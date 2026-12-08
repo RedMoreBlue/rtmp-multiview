@@ -802,8 +802,14 @@ def _load_lib(explicit, env_dir, names, what):
             return ctypes.CDLL(c)
         except OSError:
             pass
+    if not IS_WIN:
+        fix = f"run install.sh --{what.lower()}"
+    elif what == "OMT":
+        fix = "put libomt.dll and libvmx.dll next to the program"
+    else:
+        fix = "install the NDI 6 Runtime (or NDI Tools)"
     raise RuntimeError(f"cannot load the {what} library ({', '.join(names)}); "
-                       f"set output.{what.lower()}_lib or run install.sh --{what.lower()}")
+                       f"set output.{what.lower()}_lib or {fix}")
 
 
 FOURCC_UYVY = 0x59565955   # 'U','Y','V','Y'
