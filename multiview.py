@@ -3916,6 +3916,88 @@ def make_handler(app, auth, proxies, tls):
     return H
 
 
+_JOB = None
+
+
+def win_kill_children_with_us():
+    """Windows: put this process in a job object that ends every process in it when its last
+    handle (ours) closes, i.e. whenever this process ends, also when it is killed (Task
+    Manager, a closed console). The ffmpeg processes started afterwards are in the job too,
+    so none of them can be left running on their own."""
+    global _JOB
+    if not IS_WIN or _JOB:
+        return
+    try:
+        import ctypes.wintypes as wt
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                        ("LimitFlags", wt.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
+                        ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD),
+                        ("SchedulingClass", wt.DWORD)]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", Basic), ("IoInfo", ctypes.c_uint64 * 6),
+                        ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wt.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+        k32.GetCurrentProcess.restype = wt.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+        job = k32.CreateJobObjectW(None, None)
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000            # KILL_ON_JOB_CLOSE
+        if (job and k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+                and k32.AssignProcessToJobObject(job, k32.GetCurrentProcess())):
+            _JOB = job                                             # never closed: ends with us
+        else:
+            log.warning("could not tie ffmpeg to this process (error %d); if the program is "
+                        "killed, its ffmpeg processes may keep running", ctypes.get_last_error())
+    except Exception as e:
+        log.warning("could not tie ffmpeg to this process: %s", e)
+
+
+def watch_launcher(app):
+    """Windows one-file exe: the program runs as the child of a small launcher process (the one
+    you see first in Task Manager). If the launcher is ended, shut down too, instead of
+    running on unseen."""
+    if not (IS_WIN and getattr(sys, "frozen", False)
+            and os.path.basename(getattr(sys, "_MEIPASS", "")).startswith("_MEI")):
+        return
+    try:
+        import ctypes.wintypes as wt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR,
+                                                   ctypes.POINTER(wt.DWORD)]
+        ppid = os.getppid()
+        h = k32.OpenProcess(0x00100000 | 0x1000, False, ppid)  # SYNCHRONIZE | QUERY_LIMITED_INFO
+        if not h:
+            return
+        buf, n = ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
+        if (not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+                or os.path.normcase(buf.value) != os.path.normcase(sys.executable)):
+            return                                                 # not our launcher
+
+        def wait():
+            k32.WaitForSingleObject(h, 0xFFFFFFFF)
+            if app.stopping.is_set():
+                return
+            log.info("the program's launcher process was ended - shutting down")
+            app.stopping.set()
+            time.sleep(8)
+            os._exit(0)                                            # in case shutdown hangs
+        threading.Thread(target=wait, name="launcher-watch", daemon=True).start()
+    except Exception as e:
+        log.debug("launcher watch not available: %s", e)
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description="RTMP Multiview: 4 stream pulls -> 2x2 grid -> NDI/OMT")
@@ -3944,6 +4026,7 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     faulthandler.enable()          # a crash inside a native library still prints a traceback
+    win_kill_children_with_us()    # Windows: no ffmpeg left running if we are killed
     threading.excepthook = lambda a: log.error("thread %s crashed", a.thread.name if a.thread else "?",
                                                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     overrides = {}
@@ -3957,6 +4040,7 @@ def main():
     path = args.config
     log.info("config: %s", os.path.abspath(path))
     app = App(path, overrides)
+    watch_launcher(app)
 
     def stop(signum, _frame):
         try:
