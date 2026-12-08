@@ -72,11 +72,14 @@ move the mouse or tap:
 **1**–**4**). Press it to hear that channel's sound; the tile gets a green frame. Only one
 channel plays at a time: pressing another channel's speaker switches over and the first one
 goes quiet. Press the same speaker again (or **M**) to mute. It's per device, so everybody
-listens to what they want. The sound is kept in sync with the picture (it is delayed by the
-same jitter buffer), and costs about 1 Mbit/s while listening (32 kHz stereo). A dimmed
-speaker means the channel has no signal or no audio right now. On iPhone the sound plays
-even with the silent switch on (iOS 17+). `"audio_monitor": false` turns the buttons off,
-`"max_listeners"` (20) limits simultaneous listeners.
+listens to what they want. The sound is AAC at 128 kbit/s (`"audio_monitor_kbps"`), kept in
+sync with the picture (delayed by the same jitter buffer). The server only encodes a channel
+while someone listens to it, one encoder per channel shared by all its listeners (a few % of
+one CPU core). Current browsers decode it themselves with exact timing; older ones fall back
+to their built-in player, which runs about a second behind the picture. A dimmed speaker means
+the channel has no signal or no audio right now. On iPhone the sound plays even with the
+silent switch on (iOS 17+). `"audio_monitor": false` turns the buttons off, `"max_listeners"`
+(20) limits simultaneous listeners.
 
 **On a phone in portrait** you get the picture on top and a readable list under it: tally,
 name, speaker button, codec/resolution/fps and audio bars per channel. Turn the phone sideways for the full

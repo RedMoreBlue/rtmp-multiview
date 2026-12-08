@@ -125,10 +125,11 @@ DEFAULT_CONFIG = {
     "ntp_servers": ["ee.pool.ntp.org", "pool.ntp.org"],
     "ntp_interval": 900,               # seconds between NTP checks
     "audio_meters": True,
-    # Listen to one channel's sound in the browser (speaker buttons on the tiles). ffmpeg
-    # makes a small 32 kHz stereo copy of each channel's audio; it is only sent while
-    # someone listens (about 1 Mbit/s per listener).
+    # Listen to one channel's sound in the browser (speaker buttons on the tiles). While
+    # someone listens to a channel it is encoded to AAC at this bit rate (shared by all its
+    # listeners); nothing is encoded or sent while nobody listens.
     "audio_monitor": True,
+    "audio_monitor_kbps": 128,
     "max_listeners": 20,
     # Jitter buffer per input: frames are held this long and played out at the source's own
     # frame rate, so bursty RTMP delivery looks smooth. Adds this much delay. 0 = show frames
@@ -1485,11 +1486,15 @@ class ChanOMT:
 class AudioMonitor:
     """Sound of one channel for listening in the browser (web UI speaker buttons).
 
-    The channel's ffmpeg always writes a small copy of the audio (s16le, 32 kHz, stereo) to a
-    local socket. While nobody listens it is read and dropped; listeners get it delayed by the
-    tile's jitter buffer, so it stays in sync with the picture."""
-    SR, CH = 32000, 2
+    The channel's ffmpeg always writes a PCM copy of the audio (s16le, 48 kHz, stereo) to a
+    local socket; while nobody listens it is read and dropped. While somebody listens, a
+    small ffmpeg encodes it to AAC (128 kbit/s by default), delayed by the tile's jitter
+    buffer so it stays in sync with the picture. One encoder per channel, shared by all of
+    its listeners, stopped a few seconds after the last one leaves."""
+    SR, CH = 48000, 2
     MAX_Q_S = 4.0
+    ENC_IDLE_S = 3.0
+    MAX_FRAMES = 200                      # per listener, ~4 s of AAC frames
 
     def __init__(self, inp):
         self.inp = inp
@@ -1499,6 +1504,10 @@ class AudioMonitor:
         self.subs = []                    # one deque of (arrival time, bytes) per listener
         self._lsock = None
         self.last_data = 0.0
+        self.acv = threading.Condition()  # AAC side
+        self.aac_subs = []                # one deque of ADTS frames per listener
+        self.enc = None
+        self._enc_lock = threading.Lock()
 
     def available(self):
         return bool(self.mapped and self.inp.has_audio and self.inp.state == STATE_LIVE)
@@ -1568,7 +1577,113 @@ class AudioMonitor:
                 self.subs.remove(q)
 
     def listeners(self):
-        return len(self.subs)
+        return len(self.aac_subs)
+
+    # -- AAC for the browsers ------------------------------------------------------
+    def subscribe_aac(self):
+        q = deque()
+        with self.acv:
+            self.aac_subs.append(q)
+        self.ensure_encoder()
+        return q
+
+    def unsubscribe_aac(self, q):
+        with self.acv:
+            if q in self.aac_subs:
+                self.aac_subs.remove(q)
+
+    def next_frames(self, q, timeout):
+        with self.acv:
+            if not q:
+                self.acv.wait(timeout)
+            out = b"".join(q)
+            q.clear()
+        return out
+
+    def ensure_encoder(self):
+        with self._enc_lock:
+            if self.enc is not None and self.enc.poll() is None:
+                return
+            cfg = self.inp.app.cfg
+            kbps = max(32, min(320, int(cfg.get("audio_monitor_kbps") or 128)))
+            cmd = [cfg["ffmpeg"], "-hide_banner", "-loglevel", "error",
+                   "-f", "s16le", "-ar", str(self.SR), "-ac", str(self.CH), "-i", "pipe:0",
+                   "-c:a", "aac", "-b:a", f"{kbps}k", "-f", "adts", "-flush_packets", "1", "pipe:1"]
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL)
+            except OSError as e:
+                log.error("[%d] audio monitor: cannot start encoder: %s", self.inp.idx + 1, e)
+                return
+            self.enc = proc
+            log.info("[%d] audio monitor: listening started (AAC %d kbit/s)", self.inp.idx + 1, kbps)
+            threading.Thread(target=self._feed, args=(proc,), daemon=True,
+                             name=f"monfeed{self.inp.idx + 1}").start()
+            threading.Thread(target=self._enc_reader, args=(proc,), daemon=True,
+                             name=f"monenc{self.inp.idx + 1}").start()
+
+    def _feed(self, proc):
+        """PCM (delayed like the picture) into the encoder, silence while there is none,
+        until nobody has listened for ENC_IDLE_S."""
+        q = self.subscribe()
+        silence = bytes(self.SR * self.CH * 2 // 10)               # 100 ms
+        idle = None
+        try:
+            while proc.poll() is None and not self.inp.stopping:
+                if self.aac_subs:
+                    idle = None
+                elif idle is None:
+                    idle = time.monotonic()
+                elif time.monotonic() - idle > self.ENC_IDLE_S:
+                    break
+                proc.stdin.write(self.next_chunk(q, 0.1) or silence)
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.unsubscribe(q)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            log.info("[%d] audio monitor: listening stopped", self.inp.idx + 1)
+
+    def _enc_reader(self, proc):
+        """Cut the encoder's ADTS stream into whole frames for the listeners."""
+        buf = b""
+        while True:
+            try:
+                d = proc.stdout.read1(16384)
+            except (OSError, ValueError):
+                return
+            if not d:
+                return
+            buf += d
+            frames = []
+            while len(buf) >= 7:
+                if buf[0] != 0xFF or (buf[1] & 0xF6) != 0xF0:          # lost sync: find it
+                    i = buf.find(b"\xff", 1)
+                    buf = buf[i:] if i > 0 else b""
+                    continue
+                n = ((buf[3] & 3) << 11) | (buf[4] << 3) | (buf[5] >> 5)
+                if n < 7:
+                    buf = buf[1:]
+                    continue
+                if len(buf) < n:
+                    break
+                frames.append(buf[:n])
+                buf = buf[n:]
+            if frames:
+                with self.acv:
+                    for q in self.aac_subs:
+                        q.extend(frames)
+                        while len(q) > self.MAX_FRAMES:
+                            q.popleft()
+                    self.acv.notify_all()
 
     def next_chunk(self, q, timeout):
         """Audio that is due now (arrived at least the jitter-buffer delay ago), or b"" when
@@ -3272,7 +3387,7 @@ const SPK_OFF='<svg viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d=
 const SPK_ON='<svg viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
 let tiles=null, monAllowed=true;
 const monInfo={}, spkBy={}, tileEls={};
-const mon={ch:0,ctl:null,ctx:null,gain:null,next:0,srcs:new Set()};
+const mon={ch:0,ctl:null,ctx:null,gain:null,next:0,srcs:new Set(),dec:null,el:null};
 function spkButtons(ch){return spkBy[ch]||(spkBy[ch]=[])}
 function placeTiles(){
  const box=$('tiles'), img=$('mv');
@@ -3313,6 +3428,8 @@ function spkUpdate(){
 }
 function stopMon(){
  mon.ch=0; if(mon.ctl){mon.ctl.abort();mon.ctl=null}
+ if(mon.dec){try{if(mon.dec.state!=='closed')mon.dec.close()}catch(e){} mon.dec=null}
+ if(mon.el){const el=mon.el;mon.el=null;el.onerror=null;el.pause();el.removeAttribute('src');el.load()}
  mon.srcs.forEach(x=>{try{x.stop()}catch(e){}}); mon.srcs.clear(); mon.next=0;
  if(mon.ctx&&mon.ctx.state==='running')mon.ctx.suspend().catch(()=>{});
  spkUpdate();
@@ -3321,43 +3438,67 @@ function monitor(ch){
  if(!monAllowed)return;
  if(mon.ch===ch){stopMon();return}      // same channel again = mute
  stopMon();                              // only one channel at a time
- const AC=window.AudioContext||window.webkitAudioContext;
- if(!AC){alert('This browser cannot play the audio.');return}
- if(!mon.ctx){mon.ctx=new AC();mon.gain=mon.ctx.createGain();mon.gain.connect(mon.ctx.destination)}
  try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}   // iPhone: sound even with the silent switch on
+ const AC=window.AudioContext||window.webkitAudioContext;
+ if(!decOK||!AC){mon.ch=ch;spkUpdate();playEl(ch);return}
+ if(!mon.ctx){mon.ctx=new AC();mon.gain=mon.ctx.createGain();mon.gain.connect(mon.ctx.destination)}
  mon.ctx.resume().catch(()=>{});         // has to happen inside the click
  mon.ch=ch; mon.ctl=new AbortController(); spkUpdate();
  pump(ch,mon.ctl.signal);
 }
-function play(pcm,rate,nch){
- const ctx=mon.ctx, n=Math.floor(pcm.length/nch); if(!n)return;
+// AAC from the server: decoded with WebCodecs (exact buffering and sync), or played by an
+// <audio> element where the browser has no AudioDecoder (works everywhere, a bit more delay).
+let decOK=false;
+if('AudioDecoder' in window)AudioDecoder.isConfigSupported({codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2})
+ .then(r=>{decOK=!!r.supported}).catch(()=>{});
+function play(chs,rate){
+ const ctx=mon.ctx, n=chs[0].length; if(!n)return;
  const now=ctx.currentTime;
- if(mon.next>now+0.9)return;             // too far ahead (clock drift): drop this piece
- const buf=ctx.createBuffer(nch,n,rate);
- for(let c=0;c<nch;c++){const d=buf.getChannelData(c);for(let i=0,j=c;i<n;i++,j+=nch)d[i]=pcm[j]/32768}
+ // too far ahead (encoder start-up burst, clock drift): drop pieces until back at 0.3 s
+ if(mon.next>now+0.5)mon.trim=true;
+ if(mon.trim){if(mon.next>now+0.3)return;mon.trim=false}
+ const buf=ctx.createBuffer(chs.length,n,rate);
+ chs.forEach((d,c)=>buf.copyToChannel(d,c));
  if(mon.next<now+0.03)mon.next=now+0.25; // start, or ran dry: build up a short buffer again
  const src=ctx.createBufferSource(); src.buffer=buf; src.connect(mon.gain);
  src.onended=()=>mon.srcs.delete(src); mon.srcs.add(src);
  src.start(mon.next); mon.next+=n/rate;
 }
-const fmtNum=(f,k,d)=>{const m=new RegExp(k+'=([0-9]+)').exec(f);return m?+m[1]:d};
+function playEl(ch){                     // fallback: the browser's own player
+ const el=mon.el=new Audio(); el.src='audio?ch='+ch+'&t='+Date.now();
+ el.onerror=()=>{ if(mon.ch===ch&&mon.el===el)setTimeout(()=>{if(mon.ch===ch&&mon.el===el)el.src='audio?ch='+ch+'&t='+Date.now()},1000) };
+ el.play().catch(()=>{});
+}
 async function pump(ch,sig){
  while(mon.ch===ch&&!sig.aborted){
+  let dec=null;
   try{
    const r=await fetch('audio?ch='+ch,{cache:'no-store',signal:sig});
    if(r.status===401){stopMon();location.replace('login');return}
    if(!r.ok||!r.body)throw new Error(r.status);
-   const f=r.headers.get('X-Audio-Format')||'', rate=fmtNum(f,'rate',32000), nch=fmtNum(f,'channels',2);
-   const rd=r.body.getReader(), fb=2*nch, minB=fb*Math.round(rate*.04);
-   let pend=new Uint8Array(0);
+   dec=mon.dec=new AudioDecoder({
+    output:ad=>{ try{ const chs=[];
+      for(let c=0;c<ad.numberOfChannels;c++){const d=new Float32Array(ad.numberOfFrames);ad.copyTo(d,{planeIndex:c,format:'f32-planar'});chs.push(d)}
+      if(mon.ch===ch)play(chs,ad.sampleRate); } finally{ad.close()} },
+    error:()=>{}});
+   dec.configure({codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2});
+   const rd=r.body.getReader(); let pend=new Uint8Array(0), ts=0;
    for(;;){
     const {value,done}=await rd.read(); if(done||sig.aborted)break;
     const a=new Uint8Array(pend.length+value.length); a.set(pend); a.set(value,pend.length);
-    if(a.length<minB){pend=a;continue}
-    const use=a.length-a.length%fb;
-    play(new Int16Array(a.buffer.slice(0,use)),rate,nch); pend=a.slice(use);
+    let o=0;
+    while(a.length-o>=7){                 // split the stream into ADTS frames
+     if(a[o]!==0xFF||(a[o+1]&0xF6)!==0xF0){o++;continue}
+     const n=((a[o+3]&3)<<11)|(a[o+4]<<3)|(a[o+5]>>5);
+     if(n<7){o++;continue}
+     if(a.length-o<n)break;
+     if(dec.state==='configured')dec.decode(new EncodedAudioChunk({type:'key',timestamp:ts,data:a.subarray(o,o+n)}));
+     ts+=1024/48000*1e6; o+=n;
+    }
+    pend=a.slice(o);
    }
   }catch(e){ if(sig.aborted)return; }
+  finally{ if(dec&&dec.state!=='closed')try{dec.close()}catch(e){} }
   await new Promise(res=>setTimeout(res,1000));   // connection dropped: reconnect while still selected
  }
 }
@@ -3528,7 +3669,7 @@ def make_handler(app, auth, proxies, tls):
             n = nonce or "none"
             self.send_header("Content-Security-Policy",
                              f"default-src 'none'; script-src 'nonce-{n}'; style-src 'nonce-{n}'; "
-                             "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; "
+                             "img-src 'self' data:; connect-src 'self'; media-src 'self'; manifest-src 'self'; "
                              "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
             if self.https():
                 self.send_header("Strict-Transport-Security", "max-age=31536000")
@@ -3718,7 +3859,7 @@ def make_handler(app, auth, proxies, tls):
                 ps.release()
 
         def _audio(self):
-            """Raw PCM (s16le, 32 kHz, stereo) of one channel, for the speaker buttons."""
+            """One channel's sound as an AAC (ADTS) stream, for the speaker buttons."""
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             ch = dict(p.split("=", 1) for p in qs.split("&") if "=" in p).get("ch", "")
             if not app.cfg.get("audio_monitor", True):
@@ -3730,8 +3871,8 @@ def make_handler(app, auth, proxies, tls):
             mon = app.inputs[int(ch) - 1].monitor
             token = self._token()
             self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("X-Audio-Format", f"s16le;rate={mon.SR};channels={mon.CH}")
+            self.send_header("Content-Type", "audio/aac")
+            self.send_header("X-Audio-Format", f"aac;rate={mon.SR};channels={mon.CH}")
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
@@ -3739,24 +3880,29 @@ def make_handler(app, auth, proxies, tls):
             self.end_headers()
             if self.command == "HEAD":
                 return
-            q = mon.subscribe()
-            silence = bytes(mon.SR * mon.CH * 2 // 10)        # 100 ms
+            q = mon.subscribe_aac()
             try:
                 self.connection.settimeout(20)
-                checked = time.monotonic()
+                checked = last = time.monotonic()
                 while not app.stopping.is_set():
-                    data = mon.next_chunk(q, 1.0) or silence    # keeps the line (and player) alive
+                    data = mon.next_frames(q, 1.0)
                     now = time.monotonic()
                     if now - checked > 10:                      # stop when logged out / expired
                         checked = now
                         if not auth.open and not auth.public and not auth.session(token, touch=False):
                             break
+                    if not data:
+                        if now - last > 2:                      # encoder went away: start it again
+                            mon.ensure_encoder()
+                            last = now
+                        continue
+                    last = now
                     self.wfile.write(data)
                     self.wfile.flush()
             except (OSError, ValueError):
                 pass
             finally:
-                mon.unsubscribe(q)
+                mon.unsubscribe_aac(q)
 
     return H
 

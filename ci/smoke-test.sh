@@ -86,17 +86,17 @@ code=$(curl -s -b "$JAR" -o "$CFG/retry.json" -w '%{http_code}' -H 'X-MV: 1' -H 
 code=$(curl -s -b "$JAR" -o "$CFG/retry.json" -w '%{http_code}' -H 'X-MV: 1' -H 'Content-Type: application/json' -d '{"index":1}' "$BASE/api/retry")
 [ "$code" = "200" ] && grep -q '"ok": false' "$CFG/retry.json" && pass "retry on a live channel is a no-op" || fail "retry on live gave $code $(cat "$CFG/retry.json")"
 
-# audio monitoring: channel 1's sound (the 700 Hz test tone) as PCM for the speaker button
-curl -s -b "$JAR" --max-time 4 "$BASE/audio?ch=1" -o "$CFG/audio.pcm" || true
-mon=$(docker exec -i mvapp-$$ python3 -c '
+# audio monitoring: channel 1's sound (the 700 Hz test tone) as 128k AAC for the speaker button
+curl -s -b "$JAR" --max-time 5 "$BASE/audio?ch=1" -o "$CFG/audio.aac" || true
+abytes=$(wc -c < "$CFG/audio.aac")
+mon=$(docker exec -i mvapp-$$ sh -c 'ffmpeg -v error -f aac -i pipe:0 -f s16le -ac 1 -ar 48000 pipe:1 | python3 -c "
 import sys, numpy as np
-d = sys.stdin.buffer.read()
-a = np.frombuffer(d[-64000:], np.int16).reshape(-1, 2)[:, 0].astype(float)
-f = np.argmax(np.abs(np.fft.rfft(a))) * 32000 / len(a) if len(a) > 8000 else 0
-print(len(d), round(f), int(np.abs(a).max()) if len(a) else 0)' < "$CFG/audio.pcm" 2>/dev/null || echo "0 0 0")
-echo "    audio monitor: bytes freq peak = $mon"
-read -r abytes afreq apeak <<< "$mon"
-[ "$abytes" -ge 250000 ] && [ "$afreq" -ge 680 ] && [ "$afreq" -le 720 ] && [ "$apeak" -ge 500 ]   && pass "audio monitor delivers channel 1's tone" || fail "audio monitor: $mon"
+a = np.frombuffer(sys.stdin.buffer.read(), np.int16).astype(float)[-48000:]
+f = np.argmax(np.abs(np.fft.rfft(a))) * 48000 / len(a) if len(a) > 9600 else 0
+print(round(f), int(np.abs(a).max()) if len(a) else 0)"' < "$CFG/audio.aac" 2>/dev/null || echo "0 0")
+echo "    audio monitor: $abytes bytes in 5 s, tone/peak = $mon"
+read -r afreq apeak <<< "$mon"
+[ "$abytes" -ge 40000 ] && [ "$abytes" -le 110000 ] && [ "$afreq" -ge 680 ] && [ "$afreq" -le 720 ] && [ "$apeak" -ge 500 ]   && pass "audio monitor: channel 1's tone as ~128k AAC" || fail "audio monitor: $abytes bytes, $mon"
 
 cfgcode=$(curl -s -b "$JAR" -o "$CFG/cfg.json" -w '%{http_code}' "$BASE/api/config")
 [ "$cfgcode" = "200" ] && grep -q "$KEY" "$CFG/cfg.json" && pass "settings readable after login (single password)" || fail "api/config gave $cfgcode"
