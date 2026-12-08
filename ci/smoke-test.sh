@@ -87,6 +87,7 @@ code=$(curl -s -b "$JAR" -o "$CFG/retry.json" -w '%{http_code}' -H 'X-MV: 1' -H 
 [ "$code" = "200" ] && grep -q '"ok": false' "$CFG/retry.json" && pass "retry on a live channel is a no-op" || fail "retry on live gave $code $(cat "$CFG/retry.json")"
 
 # audio monitoring: channel 1's sound (the 700 Hz test tone) as 128k AAC for the speaker button
+: > "$CFG/audio.aac"
 curl -s -b "$JAR" --max-time 5 "$BASE/audio?ch=1" -o "$CFG/audio.aac" || true
 abytes=$(wc -c < "$CFG/audio.aac")
 mon=$(docker exec -i mvapp-$$ sh -c 'ffmpeg -v error -f aac -i pipe:0 -f s16le -ac 1 -ar 48000 pipe:1 | python3 -c "
@@ -96,7 +97,7 @@ f = np.argmax(np.abs(np.fft.rfft(a))) * 48000 / len(a) if len(a) > 9600 else 0
 print(round(f), int(np.abs(a).max()) if len(a) else 0)"' < "$CFG/audio.aac" 2>/dev/null || echo "0 0")
 echo "    audio monitor: $abytes bytes in 5 s, tone/peak = $mon"
 read -r afreq apeak <<< "$mon"
-[ "$abytes" -ge 40000 ] && [ "$abytes" -le 110000 ] && [ "$afreq" -ge 680 ] && [ "$afreq" -le 720 ] && [ "$apeak" -ge 500 ]   && pass "audio monitor: channel 1's tone as ~128k AAC" || fail "audio monitor: $abytes bytes, $mon"
+[ "$abytes" -ge 40000 ] && [ "$abytes" -le 110000 ] && [ "$afreq" -ge 680 ] && [ "$afreq" -le 720 ] && [ "$apeak" -ge 500 ]   && pass "audio monitor: channel 1's tone as ~128k AAC"   || { fail "audio monitor: $abytes bytes, $mon"; docker logs mvapp-$$ 2>&1 | grep -i "audio monitor" | tail -10; }
 
 cfgcode=$(curl -s -b "$JAR" -o "$CFG/cfg.json" -w '%{http_code}' "$BASE/api/config")
 [ "$cfgcode" = "200" ] && grep -q "$KEY" "$CFG/cfg.json" && pass "settings readable after login (single password)" || fail "api/config gave $cfgcode"

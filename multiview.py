@@ -1611,7 +1611,7 @@ class AudioMonitor:
                    "-c:a", "aac", "-b:a", f"{kbps}k", "-f", "adts", "-flush_packets", "1", "pipe:1"]
             try:
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL)
+                                        stderr=subprocess.PIPE)
             except OSError as e:
                 log.error("[%d] audio monitor: cannot start encoder: %s", self.inp.idx + 1, e)
                 return
@@ -1621,6 +1621,13 @@ class AudioMonitor:
                              name=f"monfeed{self.inp.idx + 1}").start()
             threading.Thread(target=self._enc_reader, args=(proc,), daemon=True,
                              name=f"monenc{self.inp.idx + 1}").start()
+            threading.Thread(target=self._enc_errors, args=(proc,), daemon=True).start()
+
+    def _enc_errors(self, proc):
+        for raw in proc.stderr:
+            line = raw.decode("utf-8", "replace").strip()
+            if line:
+                log.warning("[%d] audio monitor encoder: %s", self.inp.idx + 1, line[:200])
 
     def _feed(self, proc):
         """PCM (delayed like the picture) into the encoder, silence while there is none,
