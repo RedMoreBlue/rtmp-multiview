@@ -22,7 +22,8 @@
     "session_hours": 168,
     "admin_minutes": 30,
     "trusted_proxies": [],
-    "max_viewers": 20
+    "max_viewers": 20,
+    "public_view": false
   },
   "input_args": [],
   "connect_timeout": 15,
@@ -37,16 +38,31 @@
   "decoder_threads": 2,
   "clock": true,
   "clock_caption": "TALLINN LOCAL TIME",
+  "clock_timezone": "Europe/Tallinn",
+  "ntp_servers": [
+    "ee.pool.ntp.org",
+    "pool.ntp.org"
+  ],
   "audio_meters": true,
   "input_buffer_ms": 1000,
   "inputs": [
     {
       "name": "Korv 1",
-      "url": "rtmp://SERVER/APP/STREAMKEY1"
+      "url": "rtmp://SERVER/APP/STREAMKEY1",
+      "out": {
+        "type": "off",
+        "name": "Korv 1",
+        "format": "source"
+      }
     },
     {
       "name": "Korv 2",
-      "url": "rtmp://SERVER/APP/STREAMKEY2"
+      "url": "rtmp://SERVER/APP/STREAMKEY2",
+      "out": {
+        "type": "off",
+        "name": "Korv 2",
+        "format": "1080i50"
+      }
     },
     {
       "name": "Korv 3",

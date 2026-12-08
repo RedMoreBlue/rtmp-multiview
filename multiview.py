@@ -3,7 +3,9 @@
 RTMP Multiview
 --------------
 Pulls up to 4 RTMP/HLS/SRT feeds with ffmpeg, composites a labelled 2x2 grid
-(default 1920x1080 @ 50 fps) and sends it to the network as NDI or OMT.
+(default 1920x1080 @ 50 fps) and shows it live in the browser, optionally also as an NDI or
+OMT source. Optionally every channel can also be sent on as its own NDI/OMT source in full
+quality with all its audio (ingest server).
 
 Each tile shows the channel name, a LIVE / NO SIGNAL / CONNECTING / NOT SET
 tally, the incoming resolution, codec and the frame rate actually being
@@ -18,6 +20,8 @@ Usage:  multiview.py [/path/to/config.json]
 import base64
 import ctypes
 import ctypes.util
+import datetime
+import faulthandler
 import hashlib
 import hmac
 import ipaddress
@@ -31,6 +35,7 @@ import secrets
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import threading
@@ -88,6 +93,9 @@ DEFAULT_CONFIG = {
         "trusted_proxies": [],         # reverse proxy IPs/hostnames whose X-Forwarded-* to trust
         "tls_cert": "", "tls_key": "", # serve HTTPS directly (else use a reverse proxy)
         "max_viewers": 20,             # simultaneous live streams
+        # true = anyone who can open the page sees the live multiview without logging in; the
+        # settings (stream keys) and Retry still need the password. Env MV_PUBLIC_VIEW=1.
+        "public_view": False,
         # live stream profiles: [width, height, fps, jpeg quality 2 (best) .. 31]
         "stream_profiles": {"hd": [1920, 1080, 25, 5], "sd": [1280, 720, 15, 6],
                             "mobile": [960, 540, 10, 7]},
@@ -111,11 +119,19 @@ DEFAULT_CONFIG = {
     "decoder_threads": 2,              # threads per input (0 = ffmpeg default: one per core, much more CPU)
     "clock": True,
     "clock_caption": "",               # text under the clock, e.g. "TALLINN LOCAL TIME"
+    "clock_timezone": "Europe/Tallinn",  # IANA name for the clock; "" = the machine's own zone
+    # The clock is corrected against these NTP servers (first that answers). If none answers
+    # it shows the machine's own time. [] = machine time only.
+    "ntp_servers": ["ee.pool.ntp.org", "pool.ntp.org"],
+    "ntp_interval": 900,               # seconds between NTP checks
     "audio_meters": True,
     # Jitter buffer per input: frames are held this long and played out at the source's own
     # frame rate, so bursty RTMP delivery looks smooth. Adds this much delay. 0 = show frames
     # as soon as they arrive (lowest latency). Per input: "buffer_ms" in that input's entry.
     "input_buffer_ms": 1000,
+    # Ingest: an input entry may have "out": {"type": "ndi"|"omt"|"off", "name": "...",
+    # "format": "source"|"1080p50"|"1080i50"|"1280x720p25"..., "buffer_ms": 300} to send that
+    # channel on as its own NDI/OMT source with all its audio (see README "Ingest outputs").
     "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "inputs": [
         {"name": "Channel 1", "url": ""},
@@ -267,7 +283,8 @@ REASONS = [
     ("could not find codec parameters", "Could not detect video format"),
 ]
 ERROR_HINTS = ("error", "failed", "refused", "not found", "timed out", "invalid", "denied",
-               "no such", "unauthorized", "unreachable", "reset", "end of file", "40")
+               "no such", "unauthorized", "unreachable", "reset", "end of file", "40",
+               "does not contain")
 
 
 URL_PATH_RE = re.compile(r"((?:rtmps?|rtmpt|rtmpe|srt|https?|rtsps?|udp|rtp|tcp)://[^/\s?]+)[^\s'\"]*", re.I)
@@ -336,6 +353,13 @@ class Input:
         self.proc = None
         self.wake = threading.Event()
         self._manual = False         # "Retry now" pressed: next attempt starts at once
+        self._restart = False        # output settings changed: restart ffmpeg without a failure
+        try:
+            out = normalize_out(cfg.get("out"), idx)
+        except ValueError as e:
+            log.error("[%d] %s - channel output off", idx + 1, e)
+            out = normalize_out({}, idx)
+        self.chan = ChannelOutput(self, out)
         self.stopping = False
         self.thread = threading.Thread(target=self._run, name=f"input{idx + 1}", daemon=True)
         self.watch = threading.Thread(target=self._watchdog, name=f"watch{idx + 1}", daemon=True)
@@ -344,6 +368,7 @@ class Input:
     def start(self):
         self.thread.start()
         self.watch.start()
+        self.chan.start()
 
     def update(self, name, url):
         url = (url or "").strip()
@@ -352,6 +377,7 @@ class Input:
             log.info("[%d] URL changed", self.idx + 1)
             self.url = url
             self._reset_buffer()
+            self.chan.no_audio = False
             self.failed = False
             self.standby = False
             self.down_since = 0.0
@@ -376,10 +402,18 @@ class Input:
         self.wake.set()
         return True
 
+    def restart_attempt(self):
+        """Restart a running ffmpeg at once (its outputs changed); not counted as a failure."""
+        p = self.proc
+        if p and p.poll() is None:
+            self._restart = True
+            self._kill()
+
     def stop(self):
         self.stopping = True
         self._kill()
         self.wake.set()
+        self.chan.end_attempt()
 
     def buffer_s(self):
         v = self.cfg_in.get("buffer_ms", self.app.cfg.get("input_buffer_ms", 1000))
@@ -506,6 +540,7 @@ class Input:
             if self.state in (STATE_OFFLINE, STATE_STANDBY) and self.down_since else 0,
             "error": self.last_error,
             "attempts": self.attempts,
+            "out": self.chan.status(),
         }
 
     # -- internals ---------------------------------------------------------
@@ -545,10 +580,12 @@ class Input:
                   "ametadata=mode=print:key=lavfi.astats.1.Peak_level,"
                   "ametadata=mode=print:key=lavfi.astats.2.Peak_level")
             cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-af", af, "-f", "null", "-"]
-        return cmd
+        # outputs 3/4 (ingest): full picture + all audio to local sockets for NDI/OMT
+        return cmd + self.chan.ffmpeg_args()
 
     def _stderr_reader(self, proc):
         in_output = False
+        out_port = None
         for raw in proc.stderr:
             line = raw.decode("utf-8", "replace").strip()
             if not line:
@@ -566,10 +603,16 @@ class Input:
                 continue
             if "Parsed_ametadata" in line:      # "frame:N pts:..." headers
                 continue
-            if line.startswith("Output #") or line.startswith("Stream mapping"):
+            if line.startswith("Output #"):
                 in_output = True          # ignore our own output streams
+                m = OUT_PORT_RE.search(line)
+                out_port = int(m.group(1)) if m else None
+            elif line.startswith("Stream mapping"):
+                in_output, out_port = True, None
             elif line.startswith("Input #"):
-                in_output = False
+                in_output, out_port = False, None
+            if in_output and out_port:
+                self.chan.on_output_line(out_port, line)
             if not in_output:
                 m = VIDEO_RE.search(line)
                 if m:
@@ -646,6 +689,7 @@ class Input:
             self._kill_reason = None
             self._got_frame = False
             self._manual = False
+            self._restart = False
             self.started_t = time.monotonic()
             self.attempts += 1
             log.debug("[%d] connecting (attempt %d)", self.idx + 1, self.attempts)
@@ -685,9 +729,19 @@ class Input:
             except Exception:
                 rc = None
             reader.join(timeout=1)       # make sure all stderr lines are in before classifying
+            self.chan.end_attempt()
             if self.stopping:
                 break
+            if self._restart:            # output settings changed: start again at once
+                self._restart = False
+                continue
             if url != self.url:          # changed by the web UI; reconnect at once
+                continue
+            if (self.chan.mapped_audio and self.has_audio is False and not was_live
+                    and any("does not contain any stream" in ln.lower() for ln in self._lines)):
+                # the source has no audio, so ffmpeg refused the empty audio output
+                self.chan.no_audio = True
+                log.info("[%d] source has no audio - its network output sends silence", self.idx + 1)
                 continue
             if self._manual and not was_live:   # "Retry now" killed this attempt: start over
                 self._manual = False
@@ -753,6 +807,65 @@ def _load_lib(explicit, env_dir, names, what):
 
 
 FOURCC_UYVY = 0x59565955   # 'U','Y','V','Y'
+FOURCC_FPA1 = 0x31415046   # OMT: 32 bit float planar audio
+NDI_TC_SYNTH = 0x7fffffffffffffff
+_LIBS = {}
+_LIBS_LOCK = threading.Lock()
+
+
+def ndi_lib(ocfg):
+    """The NDI runtime, loaded and initialised once for all senders."""
+    with _LIBS_LOCK:
+        lib = _LIBS.get("ndi")
+        if lib is None:
+            lib = _load_lib(ocfg.get("ndi_lib"), "NDI_RUNTIME_DIR_V6",
+                            ["Processing.NDI.Lib.x64.dll"] if IS_WIN else ["libndi.so.6", "libndi.so"],
+                            "NDI")
+            lib.NDIlib_initialize.restype = ctypes.c_bool
+            lib.NDIlib_send_create.restype = ctypes.c_void_p
+            lib.NDIlib_send_create.argtypes = [ctypes.POINTER(NDISink.SendCreate)]
+            lib.NDIlib_send_send_video_async_v2.restype = None
+            lib.NDIlib_send_send_video_async_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(NDISink.VideoFrame)]
+            lib.NDIlib_send_send_audio_v2.restype = None
+            lib.NDIlib_send_send_audio_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(NDISink.AudioFrame)]
+            lib.NDIlib_send_get_no_connections.restype = ctypes.c_int
+            lib.NDIlib_send_get_no_connections.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            lib.NDIlib_send_destroy.argtypes = [ctypes.c_void_p]
+            if not lib.NDIlib_initialize():
+                raise RuntimeError("NDIlib_initialize failed (CPU not supported?)")
+            _LIBS["ndi"] = lib
+        return lib
+
+
+def omt_lib(ocfg):
+    with _LIBS_LOCK:
+        lib = _LIBS.get("omt")
+        if lib is None:
+            lib = _load_lib(ocfg.get("omt_lib"), None,
+                            ["libomt.dll"] if IS_WIN else ["libomt.so"], "OMT")
+            lib.omt_send_create.restype = ctypes.c_void_p
+            lib.omt_send_create.argtypes = [ctypes.c_char_p, ctypes.c_int]
+            lib.omt_send.restype = ctypes.c_int
+            lib.omt_send.argtypes = [ctypes.c_void_p, ctypes.POINTER(OMTSink.MediaFrame)]
+            lib.omt_send_connections.restype = ctypes.c_int
+            lib.omt_send_connections.argtypes = [ctypes.c_void_p]
+            lib.omt_send_destroy.argtypes = [ctypes.c_void_p]
+            try:
+                lib.omt_send_getaddress.restype = ctypes.c_int
+                lib.omt_send_getaddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            except AttributeError:
+                pass
+            _LIBS["omt"] = lib
+        return lib
+
+
+def omt_address(lib, inst):
+    try:
+        buf = ctypes.create_string_buffer(1024)
+        n = lib.omt_send_getaddress(inst, buf, 1024)
+        return buf.value.decode("utf-8", "replace") if n else ""
+    except Exception:
+        return ""
 
 
 class NDISink:
@@ -770,6 +883,12 @@ class NDISink:
                     ("line_stride_in_bytes", ctypes.c_int), ("p_metadata", ctypes.c_char_p),
                     ("timestamp", ctypes.c_int64)]
 
+    class AudioFrame(ctypes.Structure):           # NDIlib_audio_frame_v2 (float planar)
+        _fields_ = [("sample_rate", ctypes.c_int), ("no_channels", ctypes.c_int),
+                    ("no_samples", ctypes.c_int), ("timecode", ctypes.c_int64),
+                    ("p_data", ctypes.c_void_p), ("channel_stride_in_bytes", ctypes.c_int),
+                    ("p_metadata", ctypes.c_char_p), ("timestamp", ctypes.c_int64)]
+
     def __init__(self, ocfg):
         self.ocfg = ocfg
         self.lib = None
@@ -777,20 +896,7 @@ class NDISink:
 
     def open(self):
         if self.lib is None:
-            lib = _load_lib(self.ocfg.get("ndi_lib"), "NDI_RUNTIME_DIR_V6",
-                            ["Processing.NDI.Lib.x64.dll"] if IS_WIN else ["libndi.so.6", "libndi.so"],
-                            "NDI")
-            lib.NDIlib_initialize.restype = ctypes.c_bool
-            lib.NDIlib_send_create.restype = ctypes.c_void_p
-            lib.NDIlib_send_create.argtypes = [ctypes.POINTER(self.SendCreate)]
-            lib.NDIlib_send_send_video_async_v2.restype = None
-            lib.NDIlib_send_send_video_async_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(self.VideoFrame)]
-            lib.NDIlib_send_get_no_connections.restype = ctypes.c_int
-            lib.NDIlib_send_get_no_connections.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-            lib.NDIlib_send_destroy.argtypes = [ctypes.c_void_p]
-            if not lib.NDIlib_initialize():
-                raise RuntimeError("NDIlib_initialize failed (CPU not supported?)")
-            self.lib = lib
+            self.lib = ndi_lib(self.ocfg)
         groups = self.ocfg.get("ndi_groups") or None
         self._create = self.SendCreate(self.ocfg["name"].encode(),
                                        groups.encode() if groups else None, False, False)
@@ -850,16 +956,7 @@ class OMTSink:
 
     def open(self):
         if self.lib is None:
-            lib = _load_lib(self.ocfg.get("omt_lib"), None,
-                            ["libomt.dll"] if IS_WIN else ["libomt.so"], "OMT")
-            lib.omt_send_create.restype = ctypes.c_void_p
-            lib.omt_send_create.argtypes = [ctypes.c_char_p, ctypes.c_int]
-            lib.omt_send.restype = ctypes.c_int
-            lib.omt_send.argtypes = [ctypes.c_void_p, ctypes.POINTER(self.MediaFrame)]
-            lib.omt_send_connections.restype = ctypes.c_int
-            lib.omt_send_connections.argtypes = [ctypes.c_void_p]
-            lib.omt_send_destroy.argtypes = [ctypes.c_void_p]
-            self.lib = lib
+            self.lib = omt_lib(self.ocfg)
         q = self.QUALITY.get(str(self.ocfg.get("omt_quality", "default")).lower(), 0)
         self.inst = self.lib.omt_send_create(self.ocfg["name"].encode(), q)
         if not self.inst:
@@ -873,7 +970,7 @@ class OMTSink:
         self.fr.AspectRatio, self.fr.ColorSpace = w / h, 709
         self.fr.DataLength = w * h * 2
         self.tick = 10_000_000 * d / n                         # OMT timestamps: 100 ns units
-        log.info("OMT source %r created", self.ocfg["name"])
+        log.info("OMT source %r created %s", self.ocfg["name"], omt_address(self.lib, self.inst))
 
     def send(self, frame):
         self.fr.Data = frame.ctypes.data
@@ -1000,8 +1097,10 @@ class Output:
         self._busy_since = 0.0
         self._killed = False
         self._stop = False
+        self._thread = None
         if self.sink is not None:
-            threading.Thread(target=self._run, name=f"output-{kind}", daemon=True).start()
+            self._thread = threading.Thread(target=self._run, name=f"output-{kind}", daemon=True)
+            self._thread.start()
 
     @property
     def active(self):
@@ -1027,6 +1126,15 @@ class Output:
                 pass
 
     def _run(self):
+        try:
+            self._loop()
+        finally:
+            try:
+                self.sink.close()
+            except Exception:
+                pass
+
+    def _loop(self):
         opened = False
         next_try = 0.0
         backoff = 5.0
@@ -1093,11 +1201,692 @@ class Output:
         self._stop = True
         with self._cv:
             self._cv.notify()
-        if self.sink is not None:
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=3)
+            if t.is_alive():                    # stuck in a send: force it
+                try:
+                    self.sink.kill()
+                    self.sink.close()
+                except Exception:
+                    pass
+
+
+# ----------------------------------------------------------------------------
+# Per-channel network outputs (ingest)
+# ----------------------------------------------------------------------------
+
+FORMAT_PRESETS = ["source", "1080p50", "1080p25", "1080i50", "1080p59.94", "1080p29.97",
+                  "1080i59.94", "720p50", "720p59.94", "720p25"]
+FORMAT_RE = re.compile(r"^(?:(\d{3,4})x)?(\d{3,4})([pi])(\d{1,3}(?:\.\d{1,3})?)$")
+OUT_PORT_RE = re.compile(r"to 'tcp://127\.0\.0\.1:(\d+)")
+FIELD_ORDER_RE = re.compile(r"(top|bottom)( coded)? first")
+LAYOUT_CHANNELS = {"mono": 1, "stereo": 2, "downmix": 2, "2.1": 3, "3.0": 3, "3.0(back)": 3,
+                   "4.0": 4, "quad": 4, "quad(side)": 4, "3.1": 4, "5.0": 5, "5.0(side)": 5,
+                   "4.1": 5, "5.1": 6, "5.1(side)": 6, "6.0": 6, "6.0(front)": 6, "hexagonal": 6,
+                   "6.1": 7, "6.1(back)": 7, "6.1(front)": 7, "7.0": 7, "7.0(front)": 7,
+                   "7.1": 8, "7.1(wide)": 8, "7.1(wide-side)": 8, "octagonal": 8,
+                   "hexadecagonal": 16, "22.2": 24}
+
+
+def layout_channels(text):
+    t = (text or "").strip().lower()
+    m = re.match(r"(\d+) channels", t)
+    return int(m.group(1)) if m else LAYOUT_CHANNELS.get(t, 0)
+
+
+def parse_format(fmt):
+    """'source' -> None (send as received); '1080i50', '1080p25', '1280x720p50' ->
+    (width, height, interlaced, frames per second). For interlaced formats the number is the
+    field rate, as usual in broadcast: 1080i50 = 25 interlaced frames a second."""
+    f = (fmt or "source").strip().lower()
+    if f in ("", "source"):
+        return None
+    m = FORMAT_RE.match(f)
+    if not m:
+        raise ValueError(f"Unknown format {fmt!r} (use source, 1080p50, 1080i50, 1280x720p25 ...)")
+    h = int(m.group(2))
+    w = int(m.group(1)) if m.group(1) else even(h * 16 / 9)
+    inter = m.group(3) == "i"
+    rate = float(m.group(4))
+    fps = rate / 2 if inter else rate
+    if not (16 <= w <= 4096 and 16 <= h <= 2160 and 1 <= fps <= 120):
+        raise ValueError(f"Format {fmt!r} is out of range")
+    return even(w), even(h), inter, fps
+
+
+def fps_ratio(fps):
+    for n, d in ((24000, 1001), (30000, 1001), (60000, 1001), (120000, 1001)):
+        if abs(fps - n / d) < 0.005:
+            return n, d
+    if abs(fps - round(fps)) < 0.005:
+        return int(round(fps)), 1
+    return int(round(fps * 1000)), 1000
+
+
+def chan_vf(preset):
+    """ffmpeg filters for a channel output: nothing but the pixel format for 'source',
+    else deinterlace (only interlaced input) -> scale/pad -> frame rate -> interlace."""
+    if preset is None:
+        return "format=uyvy422"
+    w, h, inter, fps = preset
+    n, d = fps_ratio(fps * 2 if inter else fps)
+    vf = (f"yadif=mode=send_field:deint=interlaced,"
+          f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+          f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={n}/{d}")
+    if inter:
+        vf += ",interlace=scan=tff:lowpass=complex"
+    return vf + ",format=uyvy422"
+
+
+def normalize_out(o, idx):
+    """Validate one channel's output settings -> {type, name, format, buffer_ms}."""
+    o = o if isinstance(o, dict) else {}
+    t = str(o.get("type") or "off").strip().lower()
+    if t not in ("off", "ndi", "omt"):
+        raise ValueError(f"Channel {idx + 1}: output type must be off, ndi or omt")
+    fmt = str(o.get("format") or "source").strip().lower() or "source"
+    try:
+        parse_format(fmt)
+    except ValueError as e:
+        raise ValueError(f"Channel {idx + 1}: {e}")
+    name = " ".join(str(o.get("name") or "").split())[:60]
+    try:
+        buf = max(0, min(5000, int(o.get("buffer_ms", 300))))
+    except (TypeError, ValueError):
+        buf = 300
+    return {"type": t, "name": name, "format": fmt, "buffer_ms": buf}
+
+
+class ChanNDI:
+    def __init__(self, gcfg, name):
+        self.lib = ndi_lib(gcfg)
+        groups = gcfg.get("ndi_groups") or None
+        self._create = NDISink.SendCreate(name.encode(), groups.encode() if groups else None,
+                                          False, False)
+        self.inst = self.lib.NDIlib_send_create(ctypes.byref(self._create))
+        if not self.inst:
+            raise RuntimeError("NDIlib_send_create failed")
+        self.vf, self.af = NDISink.VideoFrame(), NDISink.AudioFrame()
+        self._inflight = None
+        self.address = ""
+
+    def send_video(self, frame, w, h, n, d, inter, ts):
+        vf = self.vf
+        vf.xres, vf.yres, vf.FourCC = w, h, FOURCC_UYVY
+        vf.frame_rate_N, vf.frame_rate_D = n, d
+        vf.picture_aspect_ratio = w / h
+        vf.frame_format_type = 0 if inter else 1        # 0 = interleaved fields, 1 = progressive
+        vf.timecode = NDI_TC_SYNTH
+        vf.p_data = frame.ctypes.data
+        vf.line_stride_in_bytes = w * 2
+        self.lib.NDIlib_send_send_video_async_v2(self.inst, ctypes.byref(vf))
+        self._inflight = frame                     # must stay valid until the next send
+
+    def send_audio(self, planar, sr, ts):
+        ch, ns = planar.shape
+        af = self.af
+        af.sample_rate, af.no_channels, af.no_samples = sr, ch, ns
+        af.timecode = NDI_TC_SYNTH
+        af.p_data = planar.ctypes.data
+        af.channel_stride_in_bytes = ns * 4
+        self.lib.NDIlib_send_send_audio_v2(self.inst, ctypes.byref(af))
+
+    def connections(self):
+        return self.lib.NDIlib_send_get_no_connections(self.inst, 0)
+
+    def close(self):
+        if self.inst:
+            self.lib.NDIlib_send_send_video_async_v2(self.inst, None)
+            self.lib.NDIlib_send_destroy(self.inst)
+            self.inst = None
+            self._inflight = None
+
+
+class ChanOMT:
+    def __init__(self, gcfg, name):
+        self.lib = omt_lib(gcfg)
+        q = OMTSink.QUALITY.get(str(gcfg.get("omt_quality", "default")).lower(), 0)
+        self.inst = self.lib.omt_send_create(name.encode(), q)
+        if not self.inst:
+            raise RuntimeError("omt_send_create failed")
+        self.address = omt_address(self.lib, self.inst)
+        self.vf, self.af = OMTSink.MediaFrame(), OMTSink.MediaFrame()
+
+    def send_video(self, frame, w, h, n, d, inter, ts):
+        f = self.vf
+        f.Type, f.Timestamp, f.Codec = 2, ts, FOURCC_UYVY
+        f.Width, f.Height, f.Stride = w, h, w * 2
+        f.Flags = 1 if inter else 0                 # OMTVideoFlags_Interlaced
+        f.FrameRateN, f.FrameRateD = n, d
+        f.AspectRatio = w / h
+        f.ColorSpace = 709 if h >= 720 else 601
+        f.Data, f.DataLength = frame.ctypes.data, w * h * 2
+        self.lib.omt_send(self.inst, ctypes.byref(f))
+
+    def send_audio(self, planar, sr, ts):
+        ch, ns = planar.shape
+        f = self.af
+        f.Type, f.Timestamp, f.Codec = 4, ts, FOURCC_FPA1
+        f.SampleRate, f.Channels, f.SamplesPerChannel = sr, ch, ns
+        f.Data, f.DataLength = planar.ctypes.data, ch * ns * 4
+        self.lib.omt_send(self.inst, ctypes.byref(f))
+
+    def connections(self):
+        return self.lib.omt_send_connections(self.inst)
+
+    def close(self):
+        if self.inst:
+            self.lib.omt_send_destroy(self.inst)
+            self.inst = None
+
+
+class ChannelOutput:
+    """Sends one channel, in full quality with all its audio, as its own NDI or OMT source
+    (ingest server). The channel's ffmpeg decodes once and also writes the full picture and
+    the audio to two local TCP sockets; frames are paced out at the stream's own rate through
+    a short jitter buffer. While the feed is down a slate with silence keeps the source up,
+    so vMix etc. never lose it."""
+
+    SLATE_FPS = 5
+    SR = 48000
+
+    def __init__(self, inp, out):
+        self.inp, self.app = inp, inp.app
+        self.cv = threading.Condition()
+        self.q = deque()                  # (UYVY frame, audio samples x channels or None)
+        self.apend = []                   # audio received since the last video frame
+        self.type, self.name, self.format, self.preset, self.buffer_s = "off", "", "source", None, 0.3
+        self.sink, self.sink_key, self.address = None, None, ""
+        self.error = ""
+        self.conns = None
+        self.sent = self.dropped = self.underruns = 0
+        self.vfmt = None                  # (w, h, interlaced, fps) of the picture ffmpeg sends
+        self.achan = 0                    # audio channels ffmpeg sends (0 = unknown / none)
+        self.no_audio = False             # source has no audio: don't ask ffmpeg for it
+        self.mapped_audio = False
+        self.ports = (None, None)
+        self._listeners = []
+        self.last_push = 0.0
+        self.live = False
+        self._prebuf, self._pb_t, self._depth = True, None, 0.0
+        self._afrac = 0.0
+        self._slate_key, self._slate = None, None
+        self._silence = {}
+        self._t0 = time.monotonic()
+        self.configure(out)
+        self.thread = threading.Thread(target=self._sender, name=f"out{inp.idx + 1}", daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    @property
+    def enabled(self):
+        return self.type in ("ndi", "omt")
+
+    def source_name(self):
+        return self.name or f"Multiview CH{self.inp.idx + 1}"
+
+    def config(self):
+        return {"type": self.type, "name": self.name, "format": self.format,
+                "buffer_ms": int(round(self.buffer_s * 1000))}
+
+    def configure(self, o):
+        """Apply normalised settings. -> True if the channel's ffmpeg has to restart."""
+        was, old_fmt = self.enabled, self.format
+        self.type, self.name, self.format = o["type"], o["name"], o["format"]
+        self.preset = parse_format(self.format)
+        self.buffer_s = o["buffer_ms"] / 1000.0
+        with self.cv:
+            self.cv.notify_all()
+        return was != self.enabled or (self.enabled and old_fmt != self.format)
+
+    # -- ffmpeg side ---------------------------------------------------------
+    def ffmpeg_args(self):
+        """Extra ffmpeg outputs for the next attempt (called right before ffmpeg starts)."""
+        self.end_attempt()
+        if not self.enabled:
+            self.mapped_audio = False
+            return []
+        self.vfmt, self.achan = None, 0
+        lv = self._listen()
+        vport = lv.getsockname()[1]
+        args = ["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", chan_vf(self.preset),
+                "-f", "rawvideo", "-pix_fmt", "uyvy422", f"tcp://127.0.0.1:{vport}"]
+        threading.Thread(target=self._video_reader, args=(lv,), daemon=True).start()
+        aport = None
+        self.mapped_audio = not self.no_audio
+        if self.mapped_audio:
+            la = self._listen()
+            aport = la.getsockname()[1]
+            args += ["-map", "0:a:0?", "-vn", "-sn", "-dn", "-c:a", "pcm_f32le",
+                     "-ar", str(self.SR), "-f", "f32le", f"tcp://127.0.0.1:{aport}"]
+            threading.Thread(target=self._audio_reader, args=(la,), daemon=True).start()
+        self.ports = (vport, aport)
+        return args
+
+    def _listen(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        s.settimeout(0.5)
+        self._listeners.append(s)
+        return s
+
+    def end_attempt(self):
+        ls, self._listeners = self._listeners, []
+        for s in ls:
             try:
-                self.sink.close()
+                s.close()
+            except OSError:
+                pass
+        self.ports = (None, None)
+
+    def on_output_line(self, port, line):
+        """ffmpeg's description of one of our outputs (stderr): picture size, rate, channels."""
+        vport, aport = self.ports
+        if port == vport:
+            m = re.search(r", (\d{2,5})x(\d{2,5})", line)
+            if m:
+                f = FPS_RE.search(line)
+                fps = float(f.group(1)) if f else 0.0
+                if not 1 <= fps <= 120:
+                    fps = self.preset[3] if self.preset else (self.inp.src_fps or 25.0)
+                inter = self.preset[2] if self.preset else bool(FIELD_ORDER_RE.search(line))
+                self.vfmt = (int(m.group(1)), int(m.group(2)), inter, fps)
+        elif port == aport:
+            m = AUDIO_RE.search(line)
+            if m:
+                self.achan = layout_channels(m.group(3)) or 2
+
+    def _accept(self, lsock):
+        while True:
+            try:
+                conn, _ = lsock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return None                       # attempt over, listener closed
+            conn.settimeout(None)
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
+            except OSError:
+                pass
+            return conn
+
+    def _video_reader(self, lsock):
+        conn = self._accept(lsock)
+        if conn is None:
+            return
+        try:
+            t = time.monotonic()
+            while self.vfmt is None:              # size comes from ffmpeg's stderr
+                if time.monotonic() - t > 10:
+                    if not self.preset:
+                        log.warning("[%d] output: could not read the picture format", self.inp.idx + 1)
+                        return
+                    w, h, inter, fps = self.preset
+                    self.vfmt = (w, h, inter, fps)
+                    break
+                time.sleep(0.02)
+            w, h = self.vfmt[0], self.vfmt[1]
+            size = w * h * 2
+            while True:
+                buf = np.empty(size, np.uint8)
+                mv, got = memoryview(buf), 0
+                while got < size:
+                    n = conn.recv_into(mv[got:])
+                    if not n:
+                        return
+                    got += n
+                self._push(buf.reshape(h, w * 2))
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def _audio_reader(self, lsock):
+        conn = self._accept(lsock)
+        if conn is None:
+            return
+        try:
+            t = time.monotonic()
+            while not self.achan and time.monotonic() - t < 10:
+                time.sleep(0.02)
+            ch = self.achan = self.achan or 2
+            step = ch * 4
+            pend = b""
+            while True:
+                data = conn.recv(262144)
+                if not data:
+                    return
+                pend += data
+                n = len(pend) // step * step
+                if n:
+                    a = np.frombuffer(pend[:n], np.float32).reshape(-1, ch)
+                    pend = pend[n:]
+                    with self.cv:
+                        self.apend.append(a)
+                        if len(self.apend) > 500:  # video stopped: don't pile up
+                            del self.apend[:250]
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def _push(self, frame):
+        now = time.monotonic()
+        fps = self.vfmt[3] if self.vfmt else 50.0
+        cap = int(fps * max(0.5, 2 * self.buffer_s)) + 5
+        with self.cv:
+            a, self.apend = self.apend, []
+            audio = (np.concatenate(a) if len(a) > 1 else a[0]) if a else None
+            self.q.append((frame, audio))
+            while len(self.q) > cap:
+                self.q.popleft()
+                self.dropped += 1
+            if self._pb_t is None:
+                self._pb_t = now
+            self.last_push = now
+            self.cv.notify()
+
+    # -- sending ---------------------------------------------------------------
+    def _open_sink(self, key):
+        kind, name = key
+        gcfg = self.app.cfg["output"]
+        self.sink = ChanNDI(gcfg, name) if kind == "ndi" else ChanOMT(gcfg, name)
+        self.sink_key, self.address, self.error = key, self.sink.address, ""
+        log.info("[%d] %s source %r created %s", self.inp.idx + 1, kind.upper(), name, self.address)
+
+    def _close_sink(self):
+        s, self.sink, self.sink_key, self.conns = self.sink, None, None, None
+        if s is not None:
+            try:
+                s.close()
             except Exception:
                 pass
+
+    def _reset_live(self):
+        with self.cv:
+            self.q.clear()
+            self.apend = []
+            self._prebuf, self._pb_t = True, None
+
+    def _sender(self):
+        next_t = slate_next = conn_t = retry_at = 0.0
+        last_err = ""
+        while not self.inp.stopping:
+            if not self.enabled:
+                self._close_sink()
+                self.live = False
+                self._reset_live()
+                self.error = ""
+                with self.cv:
+                    self.cv.wait(0.5)
+                continue
+            now = time.monotonic()
+            key = (self.type, self.source_name())
+            if self.sink_key != key:
+                self._close_sink()
+                if now < retry_at:
+                    time.sleep(min(0.5, retry_at - now))
+                    continue
+                try:
+                    self._open_sink(key)
+                    last_err = ""
+                except Exception as e:
+                    self.error = str(e)
+                    if self.error != last_err:
+                        log.error("[%d] cannot create %s output: %s", self.inp.idx + 1,
+                                  self.type.upper(), e)
+                        last_err = self.error
+                    retry_at = now + 10
+                    continue
+            if now - conn_t > 1.0:
+                conn_t = now
+                try:
+                    self.conns = self.sink.connections()
+                except Exception:
+                    self.conns = None
+            live = (self.vfmt is not None and self.inp.state == STATE_LIVE
+                    and now - self.last_push < 1.0)
+            try:
+                if live:
+                    if not self.live:
+                        self.live, next_t = True, now
+                    next_t = self._live_step(now, next_t)
+                else:
+                    if self.live:
+                        self.live = False
+                        self._reset_live()
+                    if now >= slate_next:
+                        self._send_slate()
+                        slate_next = now + 1.0 / self.SLATE_FPS
+                    with self.cv:
+                        self.cv.wait(min(0.05, max(0.001, slate_next - now)))
+            except Exception as e:
+                self.error = f"send failed: {e}"
+                log.error("[%d] %s output: %s", self.inp.idx + 1, self.type.upper(), self.error)
+                self._close_sink()
+                retry_at = time.monotonic() + 5
+        self._close_sink()
+
+    def _live_step(self, now, next_t):
+        fps = self.vfmt[3]
+        target = max(2, int(round(self.buffer_s * fps)))
+        with self.cv:
+            q = self.q
+            if self._prebuf:
+                if len(q) >= target and self._pb_t is not None and now - self._pb_t >= self.buffer_s:
+                    while len(q) > target:
+                        q.popleft()
+                        self.dropped += 1
+                    self._prebuf, self._depth, next_t = False, float(len(q)), now
+                else:
+                    self.cv.wait(0.01)
+                    return next_t
+            if len(q) > 2 * target + 2:           # far behind (burst): catch up
+                while len(q) > target:
+                    q.popleft()
+                    self.dropped += 1
+                self._depth = float(len(q))
+            if now < next_t:
+                self.cv.wait(min(next_t - now, 0.02))
+                return next_t
+            if not q:                             # ran dry: refill before going on
+                self._prebuf, self._pb_t = True, None
+                self.underruns += 1
+                return next_t
+            frame, audio = q.popleft()
+            depth = len(q)
+        dt = 1.0 / fps
+        self._depth += (depth - self._depth) * min(1.0, dt / 3.0)
+        adj = max(-0.05, min(0.05, 0.05 * (self._depth - target) / target))
+        next_t += dt / (1.0 + adj)
+        if now - next_t > 0.25:
+            next_t = now
+        self._send(frame, audio, self.vfmt)
+        return next_t
+
+    def _ts(self):
+        return int((time.monotonic() - self._t0) * 10_000_000)   # 100 ns units
+
+    def _send(self, frame, audio, vfmt):
+        w, h, inter, fps = vfmt
+        n, d = fps_ratio(fps)
+        ts = self._ts()
+        self.sink.send_video(frame, w, h, n, d, inter, ts)
+        if self.mapped_audio and self.achan:
+            if audio is not None and len(audio):
+                self.sink.send_audio(np.ascontiguousarray(audio.T), self.SR, ts)
+        else:                                     # no audio in the source: matching silence
+            self._afrac += self.SR / fps
+            ns = int(self._afrac)
+            self._afrac -= ns
+            if ns:
+                self.sink.send_audio(self._zeros(2, ns), self.SR, ts)
+        self.sent += 1
+
+    def _zeros(self, ch, ns):
+        z = self._silence.get((ch, ns))
+        if z is None:
+            z = self._silence[(ch, ns)] = np.zeros((ch, ns), np.float32)
+        return z
+
+    def _send_slate(self):
+        if self.preset:
+            w, h, inter, fps = self.preset
+        elif self.vfmt:
+            w, h, inter, fps = self.vfmt
+        else:
+            w, h, inter, fps = 1920, 1080, False, 25.0
+        img = self._slate_frame(w, h)
+        n, d = fps_ratio(fps)
+        ts = self._ts()
+        self.sink.send_video(img, w, h, n, d, inter, ts)
+        self.sink.send_audio(self._zeros(self.achan or 2, self.SR // self.SLATE_FPS), self.SR, ts)
+
+    def _slate_frame(self, w, h):
+        st = self.inp.state
+        if st not in (STATE_OFFLINE, STATE_STANDBY, STATE_UNSET):
+            st = STATE_CONNECTING
+        label, color = STATE_STYLE[st]
+        if st == STATE_UNSET:
+            label = "NO URL SET"
+        elif st == STATE_STANDBY:
+            color = (110, 150, 200)
+        detail = (self.inp.last_error or "No signal") if st == STATE_OFFLINE else (
+            "No stream - comes back by itself when one starts" if st == STATE_STANDBY else "")
+        key = (w, h, label, self.inp.name, detail)
+        if key != self._slate_key:
+            R = self.app.renderer
+            im = Image.new("RGB", (w, h), (20, 20, 24))
+            dr = ImageDraw.Draw(im)
+            dr.text((w // 2, int(h * 0.36)), self.inp.name, font=R.font(max(10, int(h * 0.06))),
+                    fill=(235, 235, 235), anchor="mm")
+            dr.text((w // 2, h // 2), label, font=R.font(max(12, int(h * 0.12))), fill=color,
+                    anchor="mm")
+            if detail:
+                f = R.font(max(9, int(h * 0.035)))
+                det = detail
+                while det and dr.textlength(det, font=f) > w * 0.86:
+                    det = det[:-2] + "…"
+                dr.text((w // 2, int(h * 0.64)), det, font=f, fill=(170, 170, 170), anchor="mm")
+            self._slate, self._slate_key = rgb_to_uyvy(np.asarray(im)), key
+        return self._slate
+
+    def status(self):
+        if not self.enabled:
+            return {"type": "off"}
+        v = self.vfmt if self.live else None
+        video = None
+        if v:
+            rate = v[3] * 2 if v[2] else v[3]
+            video = f"{v[0]}x{v[1]}{'i' if v[2] else 'p'}{round(rate, 2):g}"
+        return {"type": self.type, "name": self.source_name(), "address": self.address,
+                "format": self.format, "running": self.sink is not None, "error": self.error,
+                "receivers": self.conns, "live": self.live, "video": video,
+                "audio_channels": (self.achan if self.mapped_audio else 0) if self.live else 0,
+                "sent": self.sent, "dropped": self.dropped, "underruns": self.underruns}
+
+
+# ----------------------------------------------------------------------------
+# Clock: NTP-corrected time in a chosen time zone
+# ----------------------------------------------------------------------------
+
+def load_timezone(name):
+    """IANA time zone name -> tzinfo; None for "" (the machine's own time zone)."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        raise ValueError(f"Unknown time zone {name!r} (use a name like Europe/Tallinn)")
+
+
+class Clock:
+    def __init__(self, cfg):
+        self.offset, self.synced_at, self.server, self.error = 0.0, 0.0, "", ""
+        self.tz, self.tz_name = None, ""
+        try:
+            self.set_timezone(cfg.get("clock_timezone") or "")
+        except ValueError as e:
+            log.error("clock: %s - using the machine's time zone", e)
+        self.servers = [str(x).strip() for x in (cfg.get("ntp_servers") or []) if str(x).strip()]
+        self.interval = max(60.0, float(cfg.get("ntp_interval") or 900))
+        if self.servers:
+            threading.Thread(target=self._run, name="ntp", daemon=True).start()
+
+    def set_timezone(self, name):
+        self.tz = load_timezone(name)
+        self.tz_name = (name or "").strip()
+
+    def synced(self):
+        return bool(self.synced_at) and time.monotonic() - self.synced_at < 6 * 3600
+
+    def now(self):
+        return time.time() + (self.offset if self.synced() else 0.0)
+
+    def strftime(self, fmt="%H:%M:%S"):
+        t = self.now()
+        dt = (datetime.datetime.fromtimestamp(t, self.tz) if self.tz is not None
+              else datetime.datetime.fromtimestamp(t).astimezone())
+        return dt.strftime(fmt)
+
+    def status(self):
+        ok = self.synced()
+        return {"time": self.strftime(), "timezone": self.tz_name or "server's own",
+                "utc_offset": self.strftime("%z"),
+                "source": f"NTP {self.server}" if ok else "machine clock",
+                "offset_ms": round(self.offset * 1000) if ok else None,
+                "error": "" if ok else self.error}
+
+    @staticmethod
+    def query(server, timeout=3.0):
+        """One SNTP request -> (offset of the machine clock in seconds, round trip)."""
+        info = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)[0]
+        with socket.socket(info[0], socket.SOCK_DGRAM) as sk:
+            sk.settimeout(timeout)
+            pkt = bytearray(48)
+            pkt[0] = 0x23                          # version 4, client
+            t0 = time.time()
+            sk.sendto(pkt, info[4])
+            data = sk.recv(512)
+            t3 = time.time()
+        if len(data) < 48 or (data[0] & 7) not in (4, 5):
+            raise ValueError("bad reply")
+        if data[1] == 0 or data[0] >> 6 == 3:
+            raise ValueError("server not synchronised")
+
+        def ts(b):
+            sec, frac = struct.unpack("!II", b)
+            return sec - 2208988800 + frac / 4294967296.0
+        t1, t2 = ts(data[32:40]), ts(data[40:48])
+        return ((t1 - t0) + (t2 - t3)) / 2, (t3 - t0) - (t2 - t1)
+
+    def _run(self):
+        was_ok = None
+        while True:
+            err = ""
+            for srv in self.servers:
+                try:
+                    off, _rtt = self.query(srv)
+                except Exception as e:
+                    err = f"{srv}: {e}"
+                    continue
+                if was_ok is not True or abs(off - self.offset) > 0.5:
+                    log.info("clock: NTP %s - machine clock is %+.3f s off", srv, off)
+                self.offset, self.synced_at, self.server, self.error = off, time.monotonic(), srv, ""
+                was_ok = True
+                break
+            else:
+                self.error = err or "no NTP server answered"
+                if was_ok is not False:
+                    log.warning("clock: NTP not reachable (%s) - showing the machine clock", self.error)
+                was_ok = False
+            time.sleep(self.interval if was_ok else 60)
 
 
 # ----------------------------------------------------------------------------
@@ -1340,6 +2129,7 @@ class App:
         self.fps = float(o["fps"])
         self.renderer = Renderer(self.layout, self.cfg["font"])
         self.inputs = [Input(i, c, self) for i, c in enumerate((self.cfg["inputs"] + [{}] * 4)[:4])]
+        self.clock = Clock(self.cfg)
         self.stopping = threading.Event()
         kind = (o.get("type") or "ndi").lower() if o.get("enabled", True) else "off"
         self.output = Output(make_sink(o), kind)
@@ -1420,6 +2210,27 @@ class App:
         return cfg
 
     def save_inputs(self, items, caption=None):
+        self.save_settings({"inputs": items, "caption": caption})
+
+    def set_program_output(self, enabled, kind, name):
+        """Switch the whole-multiview NDI/OMT output at runtime."""
+        o = self.cfg["output"]
+        if (bool(o.get("enabled")) == enabled and str(o.get("type") or "").lower() == kind
+                and o.get("name") == name):
+            return
+        o.update(enabled=enabled, type=kind, name=name)
+        old = self.output
+        self.output = Output(make_sink(o), kind if enabled else "off")
+        old.stop()
+        log.info("multiview network output: %s", f"{kind.upper()} {name!r}" if enabled else "off")
+
+    def save_settings(self, body):
+        """Settings from the web UI: channels (+ their outputs), clock text / time zone and
+        the multiview output. Everything is validated before anything is applied."""
+        items = body.get("inputs", [])
+        if not isinstance(items, list) or not all(isinstance(x, dict) for x in items):
+            raise ValueError("expected a list of {name, url}")
+        caption, tz, prog = body.get("caption"), body.get("timezone"), body.get("output")
         clean = []
         for i, item in enumerate(items[:4]):
             name = str(item.get("name", "")).strip()[:60]
@@ -1429,11 +2240,34 @@ class App:
                 raise ValueError(f"Input {i + 1}: URL must start with rtmp://, srt://, https:// …")
             if changed and any(c in url for c in "\r\n\t "):
                 raise ValueError(f"Input {i + 1}: URL contains spaces")
-            clean.append((name, url))
+            out = normalize_out(item["out"], i) if isinstance(item.get("out"), dict) else None
+            clean.append((name, url, out))
+        if tz is not None:
+            tz = str(tz).strip()[:64]
+            load_timezone(tz)
+        if prog is not None:
+            if not isinstance(prog, dict):
+                raise ValueError("bad output settings")
+            pkind = str(prog.get("type") or "omt").strip().lower()
+            if pkind not in ("ndi", "omt"):
+                raise ValueError("Multiview output must be NDI or OMT")
+            penabled = bool(prog.get("enabled"))
+            pname = " ".join(str(prog.get("name") or "").split())[:60] or "RTMP Multiview"
         with self.cfg_lock:
-            for i, (name, url) in enumerate(clean):
-                self.inputs[i].update(name, url)
-                self.cfg["inputs"][i] = {**self.cfg["inputs"][i], "name": name, "url": url}
+            for i, (name, url, out) in enumerate(clean):
+                inp = self.inputs[i]
+                inp.update(name, url)
+                entry = {**self.cfg["inputs"][i], "name": name, "url": url}
+                if out is not None:
+                    if inp.chan.configure(out):
+                        inp.restart_attempt()
+                    entry["out"] = out
+                self.cfg["inputs"][i] = entry
+            if tz is not None:
+                self.clock.set_timezone(tz)
+                self.cfg["clock_timezone"] = tz
+            if prog is not None:
+                self.set_program_output(penabled, pkind, pname)
             # write back only what was in the file plus the inputs, keep the file mode 600
             on_disk = {}
             if os.path.exists(self.config_path):
@@ -1444,6 +2278,12 @@ class App:
                 caption = " ".join(str(caption).split())[:80]
                 self.cfg["clock_caption"] = caption
                 on_disk["clock_caption"] = caption
+            if tz is not None:
+                on_disk["clock_timezone"] = tz
+            if prog is not None:
+                od = on_disk.get("output") if isinstance(on_disk.get("output"), dict) else {}
+                od.update(enabled=penabled, type=pkind, name=pname)
+                on_disk["output"] = od
             tmp = self.config_path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1520,7 +2360,7 @@ class App:
                              reserve_left=res if i % 2 == 1 else 0,
                              reserve_right=res if i % 2 == 0 else 0, video_above=i < 2), lx, ly)
         if box_w:
-            c = R.center(time.strftime("%H:%M:%S") if show_clock else "", caption)
+            c = R.center(self.clock.strftime("%H:%M:%S") if show_clock else "", caption)
             blit(fr, c, even((L.W - box_w) // 2), L.band_y)
 
     def _rate(self, sinks, previews=()):
@@ -1546,8 +2386,14 @@ class App:
         log.info("running %dx%d @ %g fps (idle %s fps), output=%s, display=%s",
                  self.layout.W, self.layout.H, self.fps, self.cfg.get("idle_fps"),
                  self.output.type, "on" if self.display else "off")
+        started = beat = time.monotonic()
         while not self.stopping.is_set():
             t0 = time.monotonic()
+            if t0 - beat >= 3600:                # hourly heartbeat: helps diagnose crashes
+                beat = t0
+                log.info("alive %s · memory %s · %d threads · mode %s · %s",
+                         fmt_dur(t0 - started), rss_text(), threading.active_count(), self.mode,
+                         ", ".join(f"{i.idx + 1}:{i.state}" for i in self.inputs))
             sinks = [s for s in (self.output, self.display) if s and s.active]
             previews = [p for p in self.previews.values() if p.active]
             rate, self.mode = self._rate(sinks, previews)
@@ -1601,11 +2447,14 @@ class App:
         """Settings for the admin panel - the only place stream URLs (keys) are sent out."""
         o = self.cfg["output"]
         return {
-            "inputs": [{"index": i.idx + 1, "name": i.name, "url": i.url, "state": i.state}
-                       for i in self.inputs],
+            "inputs": [{"index": i.idx + 1, "name": i.name, "url": i.url, "state": i.state,
+                        "out": i.chan.config()} for i in self.inputs],
             "caption": self.cfg.get("clock_caption") or "",
+            "timezone": self.clock.tz_name,
             "open": auth.open, "separate_admin": bool(auth.admin_pw),
-            "output": {"enabled": bool(o.get("enabled")), "type": o.get("type"), "name": o.get("name")},
+            "output": {"enabled": bool(o.get("enabled")), "type": (o.get("type") or "omt").lower(),
+                       "name": o.get("name")},
+            "formats": FORMAT_PRESETS,
         }
 
     def status(self):
@@ -1628,7 +2477,8 @@ class App:
             "inputs": [i.status() for i in self.inputs],
             "caption": self.cfg.get("clock_caption") or "",
             "standby_retry": max(5.0, float(self.cfg.get("standby_retry") or 60)),
-            "time": time.strftime("%H:%M:%S"),
+            "time": self.clock.strftime("%H:%M:%S"),
+            "clock": self.clock.status(),
         }
 
 
@@ -1794,6 +2644,18 @@ class PreviewStream:
 PBKDF2_ITERATIONS = 300_000
 
 
+def rss_text():
+    """Resident memory of this process (Linux), for the heartbeat log line."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return f"{int(line.split()[1]) // 1024} MB"
+    except OSError:
+        pass
+    return "n/a"
+
+
 def hash_password(password):
     salt = secrets.token_bytes(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)
@@ -1827,6 +2689,9 @@ class Auth:
         self.view_pw = os.environ.get("MV_PASSWORD") or str(wcfg.get("password") or "")
         self.admin_pw = os.environ.get("MV_ADMIN_PASSWORD") or str(wcfg.get("admin_password") or "")
         self.open = not self.view_pw and not self.admin_pw
+        env = os.environ.get("MV_PUBLIC_VIEW")
+        pv = env if env is not None else wcfg.get("public_view", False)
+        self.public = (not self.open) and str(pv).strip().lower() in ("1", "true", "yes", "on")
         self.session_s = max(0.1, float(wcfg.get("session_hours") or 168)) * 3600
         self.admin_s = max(1.0, float(wcfg.get("admin_minutes") or 30)) * 60
         self.sessions = {}            # sha256(token) -> {"exp": t, "admin_until": t}
@@ -2026,6 +2891,11 @@ label{display:block;font-size:12px;color:var(--mut);margin:10px 0 4px}
 .urlrow .in{flex:1;min-width:0}
 .urlrow .btn{flex:none;background:rgba(255,255,255,.07)}
 .urlrow .retry:disabled{opacity:.35;cursor:default}
+.outrow{display:flex;gap:6px;margin-bottom:6px}
+.outrow .in{flex:1;min-width:0}
+select.in{font-family:inherit}
+.ostat{margin-top:2px;word-break:break-word}
+.ostat.err{color:#ff6b6b}
 .ch .rmsg{margin-left:auto;font-weight:400}
 /* Phones: the settings page scrolls as a normal page instead of a fixed panel with its own
    scrolling. iOS WebKit (Safari and Chrome on iPhone) misplaces the text cursor and jumps
@@ -2058,13 +2928,19 @@ label{display:block;font-size:12px;color:var(--mut);margin:10px 0 4px}
 <aside id="drawer" aria-label="Settings">
  <div class="dh"><h2>Settings</h2><button class="btn" id="close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
  <div id="adminbox" class="card" hidden>
-  <div>Enter the admin password to change channels.</div>
+  <div id="admintext">Enter the admin password to change channels.</div>
   <label for="apw">Admin password</label><input id="apw" class="in" type="password" autocomplete="current-password">
   <div class="actions"><button class="btn primary" id="alogin" type="button">Unlock</button><span id="aerr" class="note err"></span></div>
  </div>
  <form id="cfg" hidden autocomplete="off">
-  <div class="card"><label for="caption">Text under the clock</label><input id="caption" class="in" maxlength="80" placeholder="TALLINN LOCAL TIME"></div>
+  <div class="card"><label for="caption">Text under the clock</label><input id="caption" class="in" maxlength="80" placeholder="TALLINN LOCAL TIME">
+   <label for="tz">Clock time zone</label><input id="tz" class="in" list="tzs" maxlength="64" spellcheck="false" autocapitalize="off" placeholder="Europe/Tallinn (empty = the server's own)">
+   <datalist id="tzs"><option value="Europe/Tallinn"><option value="Europe/Helsinki"><option value="Europe/Riga"><option value="Europe/Vilnius"><option value="Europe/Stockholm"><option value="Europe/Berlin"><option value="Europe/London"><option value="UTC"></datalist>
+   <div class="note ostat" id="clockinfo"></div></div>
   <div id="chans"></div>
+  <div class="card"><label for="pout">Whole multiview as a network source</label>
+   <div class="outrow"><select id="pout" class="in"><option value="off">Off</option><option value="omt">OMT</option><option value="ndi">NDI</option></select>
+   <input id="pname" class="in" maxlength="60" placeholder="RTMP Multiview"></div><div class="note ostat" id="pstat"></div></div>
   <div class="actions"><button class="btn primary" type="submit">Save &amp; apply</button><span id="msg" class="note"></span></div>
  </form>
  <div class="card note" id="sysinfo"></div>
@@ -2138,12 +3014,19 @@ function render(s){
   else if(i.state==='connecting') m='Connecting...';
   else m='No URL set';
   r.meta.textContent=m;
-  if(cards[i.index]){cards[i.index].state=i.state;cardState(i.index,i.state)}
+  if(i.out&&i.out.type!=='off')r.meta.textContent+=' · '+i.out.type.toUpperCase()+' out'+(i.out.receivers?' ('+i.out.receivers+')':'');
+  const cc=cards[i.index];
+  if(cc){cc.state=i.state;cardState(i.index,i.state);const t=outText(i.out);cc.ostat.textContent=t;cc.ostat.classList.toggle('err',!!(i.out&&i.out.error))}
   [0,1].forEach(c=>{const v=i.state==='live'&&i.has_audio?i.levels[c]:null;
    r.bars[c].style.width=(100-(v===null?0:Math.max(0,Math.min(100,(v+60)/60*100))))+'%';
    r.dbs[c].textContent=i.state!=='live'?'':(i.has_audio===false?'no audio':(v===null?'silent':v.toFixed(1)+' dB'))});
  });
  const o=s.output;
+ if(s.session){sess=s.session;$('logout').hidden=!sess.logged_in}
+ const k=s.clock;
+ if(k)$('clockinfo').textContent='Now '+k.time+' · '+k.timezone+' (UTC'+k.utc_offset.slice(0,3)+':'+k.utc_offset.slice(3)+') · '+k.source+
+   (k.offset_ms!=null?' (server clock '+(k.offset_ms>=0?'+':'')+k.offset_ms+' ms off)':'')+(k.error?' · '+k.error:'');
+ $('pstat').textContent=o.enabled?(o.type.toUpperCase()+' "'+o.name+'" · '+(o.running?'running':'NOT running: '+(o.error||'starting'))+(o.connections!=null?' · '+o.connections+' connections':'')):'';
  $('sysinfo').textContent='Mode: '+s.mode+' · '+s.rate+' fps · viewers: '+s.viewers+
   ' · network output: '+(o.enabled?(o.type.toUpperCase()+' '+(o.running?'running':'NOT running')+(o.connections!=null?' ('+o.connections+' receivers)':'')):'off');
 }
@@ -2171,6 +3054,17 @@ function closeDrawer(){if(!body.classList.contains('open'))return;
 function keepScroll(fn){const y=scrollY,dt=$('drawer').scrollTop;fn();
  const back=()=>{scrollTo(0,y);$('drawer').scrollTop=dt};back();requestAnimationFrame(back);setTimeout(back,350)}
 const cards={};
+let sess={logged_in:true,public:false}, lastCfg=null;
+function showLogin(msg){$('admintext').textContent=msg;$('adminbox').hidden=false;$('cfg').hidden=true;$('apw').focus()}
+const fmtName=f=>f==='source'?'As received':f;
+function outText(o){
+ if(!o||o.type==='off')return '';
+ const t=o.type.toUpperCase()+' "'+o.name+'"';
+ if(o.error)return t+': '+o.error;
+ const parts=[t, o.live?(o.video+(o.audio_channels?' + '+o.audio_channels+' ch audio':' (no audio, silence)')):'sending slate (no live feed)'];
+ if(o.receivers!=null)parts.push(o.receivers+' connection'+(o.receivers===1?'':'s'));
+ return parts.join(' · ');
+}
 function cardState(k,st){const c=cards[k];if(!c)return;
  c.pill.className='pill '+st; c.pill.textContent=LABEL[st]||st;
  c.retry.disabled=(st==='live'||st==='unset'||!c.saved);
@@ -2180,10 +3074,11 @@ const H={'Content-Type':'application/json','X-MV':'1'};
 async function loadConfig(){
  $('msg').textContent='';
  const r=await fetch('api/config',{cache:'no-store'});
- if(r.status===401){location.replace('login');return}
- if(r.status===403){$('adminbox').hidden=false;$('cfg').hidden=true;$('apw').focus();return}
- const c=await r.json(); $('adminbox').hidden=true; $('cfg').hidden=false; $('openwarn').hidden=!c.open;
- $('caption').value=c.caption||'';
+ if(r.status===401){ if(sess.public){showLogin('Sign in to change the settings.');return} location.replace('login');return}
+ if(r.status===403){showLogin('Enter the admin password to change channels.');return}
+ const c=await r.json(); lastCfg=c; $('adminbox').hidden=true; $('cfg').hidden=false; $('openwarn').hidden=!c.open;
+ $('caption').value=c.caption||''; $('tz').value=c.timezone||'';
+ $('pout').value=c.output.enabled?c.output.type:'off'; $('pname').value=c.output.name||'';
  const box=$('chans'); box.textContent=''; for(const k in cards)delete cards[k];
  c.inputs.forEach((i,k)=>{
   const d=document.createElement('div'); d.className='card';
@@ -2191,12 +3086,21 @@ async function loadConfig(){
    '<label>Title shown on the multiview</label><input class="in nm" maxlength="60">'+
    '<label>Stream URL (rtmp://, srt://, https://...m3u8)</label>'+
    '<div class="urlrow"><input class="in url" type="password" spellcheck="false" autocapitalize="off" placeholder="rtmp://server/app/streamkey">'+
-   '<button class="btn show" type="button">Show</button><button class="btn retry" type="button">Retry</button></div>';
+   '<button class="btn show" type="button">Show</button><button class="btn retry" type="button">Retry</button></div>'+
+   '<label>Send this channel on to the network (ingest)</label>'+
+   '<div class="outrow"><select class="in otype"><option value="off">Off</option><option value="omt">OMT</option><option value="ndi">NDI</option></select>'+
+   '<select class="in ofmt" title="Picture format"></select></div>'+
+   '<input class="in oname" maxlength="60" spellcheck="false"><div class="note ostat"></div>';
   d.querySelector('.ch span').textContent='Channel '+(k+1);
   const rmsg=document.createElement('span'); rmsg.className='rmsg note'; d.querySelector('.ch').appendChild(rmsg);
   const u=d.querySelector('.url'), show=d.querySelector('.show'), retry=d.querySelector('.retry');
   d.querySelector('.nm').value=i.name; u.value=i.url;
-  const c=cards[k+1]={pill:d.querySelector('.pill'),retry,saved:true};
+  const c=cards[k+1]={pill:d.querySelector('.pill'),retry,saved:true,ostat:d.querySelector('.ostat')};
+  const ot=d.querySelector('.otype'), of=d.querySelector('.ofmt'), on=d.querySelector('.oname');
+  (c_formats(i.out.format)).forEach(f=>{const o=document.createElement('option');o.value=f;o.textContent=fmtName(f);of.appendChild(o)});
+  ot.value=i.out.type; of.value=i.out.format; on.value=i.out.name; on.placeholder='Source name: Multiview CH'+(k+1);
+  const sync=()=>{const off=ot.value==='off';of.hidden=off;on.hidden=off;c.ostat.hidden=off};
+  ot.onchange=sync; sync();
   u.oninput=()=>{c.saved=u.value.trim()===i.url;cardState(k+1,c.state)};
   // don't let the buttons steal focus from the field (closes the keyboard and scrolls on iOS)
   [show,retry].forEach(b=>b.addEventListener('mousedown',e=>e.preventDefault()));
@@ -2212,6 +3116,7 @@ async function loadConfig(){
   c.state=i.state; cardState(k+1,i.state);
   box.appendChild(d);
  });
+ function c_formats(cur){return cur&&c.formats.indexOf(cur)<0?c.formats.concat([cur]):c.formats}
 }
 $('alogin').onclick=async()=>{
  $('aerr').textContent='';
@@ -2222,14 +3127,19 @@ $('alogin').onclick=async()=>{
 $('apw').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('alogin').click()}};
 $('cfg').onsubmit=async e=>{
  e.preventDefault();
- const inputs=[...$('chans').children].map(d=>({name:d.querySelector('.nm').value,url:d.querySelector('.url').value}));
- const r=await fetch('api/config',{method:'POST',headers:H,body:JSON.stringify({inputs,caption:$('caption').value})});
+ const inputs=[...$('chans').children].map(d=>({name:d.querySelector('.nm').value,url:d.querySelector('.url').value,
+  out:{type:d.querySelector('.otype').value,format:d.querySelector('.ofmt').value,name:d.querySelector('.oname').value}}));
+ const pv=$('pout').value;
+ const output={enabled:pv!=='off',type:pv!=='off'?pv:((lastCfg&&lastCfg.output.type)||'omt'),name:$('pname').value};
+ const r=await fetch('api/config',{method:'POST',headers:H,body:JSON.stringify({inputs,caption:$('caption').value,timezone:$('tz').value,output})});
  const j=await r.json().catch(()=>({}));
  if(r.status===403){loadConfig();return}
  $('msg').textContent=r.ok?'Saved':('Error: '+(j.error||r.status));
+ if(r.ok)$('cfg').querySelectorAll('.url').forEach((u,k)=>{const c=cards[k+1];if(c){c.saved=true;cardState(k+1,c.state)}});
  setTimeout(()=>{$('msg').textContent=''},4000);
 };
-$('logout').onclick=async()=>{await fetch('api/logout',{method:'POST',headers:H}).catch(()=>{});location.replace('login')};
+$('logout').onclick=async()=>{await fetch('api/logout',{method:'POST',headers:H}).catch(()=>{});
+ if(sess.public){closeDrawer();sess.logged_in=false;$('logout').hidden=true}else location.replace('login')};
 
 startStream(true); wakeLock();
 })();
@@ -2366,15 +3276,17 @@ def make_handler(app, auth, proxies, tls):
             if path == "/login":
                 return self._redirect("./") if s else self._page(LOGIN_PAGE)
             if path in ("/", "/index.html"):
-                return self._page(VIEWER_PAGE) if s else self._redirect("login")
-            if not s:
+                return self._page(VIEWER_PAGE) if (s or auth.public) else self._redirect("login")
+            if not s and not (auth.public and path in ("/stream.mjpg", "/snapshot.jpg", "/api/status")):
                 return self._json(401, {"error": "login required"})
             if path == "/stream.mjpg":
                 return self._stream()
             if path == "/snapshot.jpg":
                 return self._send(200, app.snapshot_jpeg(), "image/jpeg")
             if path == "/api/status":
-                return self._json(200, app.status())
+                st = app.status()
+                st["session"] = {"logged_in": bool(s), "public": auth.public}
+                return self._json(200, st)
             if path == "/api/config":
                 if not auth.is_admin(s, touch=True):
                     return self._json(403, {"error": "admin password required"})
@@ -2416,14 +3328,7 @@ def make_handler(app, auth, proxies, tls):
                     if not auth.is_admin(s, touch=True):
                         return self._json(403, {"error": "admin password required"})
                     body = self._body()
-                    caption = None
-                    if isinstance(body, dict):
-                        items, caption = body.get("inputs", []), body.get("caption")
-                    else:
-                        items = body
-                    if not isinstance(items, list) or not all(isinstance(x, dict) for x in items):
-                        raise ValueError("expected a list of {name, url}")
-                    app.save_inputs(items, caption)
+                    app.save_settings(body if isinstance(body, dict) else {"inputs": body})
                     log.info("web: settings changed from %s", self.client_ip())
                     return self._json(200, {"ok": True})
                 self._send(404, b"not found", "text/plain")
@@ -2456,7 +3361,7 @@ def make_handler(app, auth, proxies, tls):
                     now = time.monotonic()
                     if now - checked > 10:                  # stop when logged out / expired
                         checked = now
-                        if not auth.open and not auth.session(token, touch=False):
+                        if not auth.open and not auth.public and not auth.session(token, touch=False):
                             break
                     if jpg is None or seq == last:
                         continue
@@ -2499,6 +3404,9 @@ def main():
         return
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    faulthandler.enable()          # a crash inside a native library still prints a traceback
+    threading.excepthook = lambda a: log.error("thread %s crashed", a.thread.name if a.thread else "?",
+                                               exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     overrides = {}
     if args.fullscreen:
         overrides[("display", "fullscreen")] = True
@@ -2511,10 +3419,17 @@ def main():
     log.info("config: %s", os.path.abspath(path))
     app = App(path, overrides)
 
-    def stop(*_):
+    def stop(signum, _frame):
+        try:
+            name = signal.Signals(signum).name
+        except ValueError:
+            name = str(signum)
+        log.info("received %s - shutting down (sent by docker stop/systemd/Ctrl+C or the host)", name)
         app.stopping.set()
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, stop)
 
     w = app.cfg["web"]
     auth = Auth(w)
@@ -2545,10 +3460,16 @@ def main():
                 scheme = "https"
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             log.info("web UI on %s://%s:%s/ (%s)", scheme, w.get("bind", "0.0.0.0"), w["port"],
-                     "no login" if auth.open else "login required")
+                     "no login" if auth.open else
+                     "public view, login for settings" if auth.public else "login required")
         except (OSError, ssl.SSLError) as e:
             log.error("web UI disabled - cannot listen on port %s: %s", w["port"], e)
-    app.run()
+    try:
+        app.run()
+    except BaseException:
+        log.exception("fatal error - exiting")
+        raise
+    log.info("stopped")
 
 
 if __name__ == "__main__":

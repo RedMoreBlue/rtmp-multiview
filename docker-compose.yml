@@ -4,6 +4,8 @@
 #   mkdir -p config && sudo chown 10001:10001 config
 #   docker compose up -d                      # LAN: http://<host>:8080
 #   docker compose --profile https up -d      # + Caddy with automatic HTTPS on MV_DOMAIN
+#   docker compose -f docker-compose.yml -f docker-compose.ingest.yml up -d
+#                                             # ingest: per-channel OMT/NDI outputs on the LAN
 #
 # For access from the internet use the https profile (or your own reverse proxy with TLS),
 # and don't expose port 8080 itself to the internet: it is plain HTTP.
@@ -15,6 +17,10 @@ services:
     environment:
       MV_PASSWORD: ${MV_PASSWORD:?Set MV_PASSWORD in .env}
       MV_ADMIN_PASSWORD: ${MV_ADMIN_PASSWORD:-}
+      # 1 = the multiview is visible without login (settings still need the password)
+      MV_PUBLIC_VIEW: ${MV_PUBLIC_VIEW:-0}
+      # time zone of the log lines (the on-screen clock has its own setting in the web UI)
+      TZ: ${TZ:-Europe/Tallinn}
       # only X-Forwarded-* headers from the Caddy container are believed
       MV_TRUSTED_PROXIES: caddy
     volumes:

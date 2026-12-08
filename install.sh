@@ -35,7 +35,7 @@ echo "==> Packages"
 apt-get update
 apt-get install -y --no-install-recommends \
   python3 python3-numpy python3-pil ffmpeg fonts-dejavu-core avahi-daemon \
-  ca-certificates curl
+  ca-certificates curl tzdata
 
 echo "==> Files"
 id multiview >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin multiview

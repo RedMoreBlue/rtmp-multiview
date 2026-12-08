@@ -10,9 +10,9 @@ if (-not (Test-Path "$venv\Scripts\python.exe")) {
     python -m venv $venv
 }
 $py = "$venv\Scripts\python.exe"
-Write-Host "==> Installing numpy, pillow, pyinstaller"
+Write-Host "==> Installing numpy, pillow, tzdata, pyinstaller"
 & $py -m pip install --quiet --upgrade pip
-& $py -m pip install --quiet numpy pillow pyinstaller
+& $py -m pip install --quiet numpy pillow tzdata pyinstaller
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 Write-Host "==> Building"
@@ -20,6 +20,7 @@ Write-Host "==> Building"
     --name rtmp-multiview `
     --distpath dist --workpath .build --specpath .build `
     --exclude-module tkinter --exclude-module unittest `
+    --hidden-import tzdata --collect-data tzdata `
     multiview.py
 if ($LASTEXITCODE -ne 0) { throw "pyinstaller failed" }
 

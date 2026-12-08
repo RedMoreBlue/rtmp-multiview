@@ -1,0 +1,19 @@
+# Ingest mode: send channels on as OMT/NDI sources to the LAN (vMix etc.).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ingest.yml up -d
+#
+# OMT and NDI find each other with mDNS and use a range of TCP ports, so the container
+# shares the host's network here (the web UI is then on http://<host>:8080 directly).
+# OMT is built into the image. NDI is not included (licence): to use NDI, download the NDI
+# SDK for Linux, copy lib/x86_64-linux-gnu/libndi.so.6 into ./ndi next to this file.
+# Each channel output needs about 100-300 MB of memory and 0.3-0.5 CPU core at 1080p50.
+services:
+  multiview:
+    network_mode: host
+    ports: !reset []
+    volumes:
+      - ./ndi:/opt/ndi:ro
+    deploy:
+      resources:
+        limits:
+          memory: 3g

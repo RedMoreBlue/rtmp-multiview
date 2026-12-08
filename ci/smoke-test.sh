@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test of the Docker image: RTMP source -> multiview container -> login, live status,
-# MJPEG stream, security checks. Usage: ci/smoke-test.sh <image>
+# MJPEG stream, OMT channel outputs, clock, public view, security checks.
+# Usage: ci/smoke-test.sh <image>
 set -euo pipefail
 IMG="${1:-rtmp-multiview:test}"
 NET=mvtest-$$
@@ -14,7 +15,7 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; fails=$((fails + 1)); }
 cleanup() {
   docker logs mvapp-$$ > "$CFG/app.log" 2>&1 || true
-  docker rm -f mvsrc-$$ mvapp-$$ >/dev/null 2>&1 || true
+  docker rm -f mvsrc-$$ mvapp-$$ mvpub-$$ >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -38,8 +39,10 @@ docker run -d --name mvsrc-$$ --network "$NET" --network-alias mvsrc --entrypoin
   -f lavfi -i sine=frequency=700:sample_rate=48000 -c:v libx264 -preset ultrafast -tune zerolatency \
   -g 50 -c:a aac -ac 2 -f flv -listen 1 "rtmp://0.0.0.0:1935/live/$KEY" >/dev/null
 cat > "$CFG/config.json" <<EOF
-{"inputs": [{"name": "CI live", "url": "rtmp://mvsrc:1935/live/$KEY"},
-            {"name": "CI refused", "url": "rtmp://mvsrc:1936/live/$KEY"},
+{"inputs": [{"name": "CI live", "url": "rtmp://mvsrc:1935/live/$KEY",
+             "out": {"type": "omt", "name": "CI CH1", "format": "1080i50"}},
+            {"name": "CI refused", "url": "rtmp://mvsrc:1936/live/$KEY",
+             "out": {"type": "omt", "name": "CI CH2"}},
             {"name": "Three", "url": ""}, {"name": "Four", "url": ""}]}
 EOF
 chmod -R a+rwX "$CFG"
@@ -92,6 +95,35 @@ done
 [ "$h" = "healthy" ] && pass "Docker healthcheck healthy" || fail "health status $h"
 
 docker logs mvapp-$$ 2>&1 | grep -q "$KEY" && fail "stream key appears in the logs" || pass "stream key not in logs"
+
+# clock: time zone database present, Tallinn by default
+clk=$(curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; c=json.load(sys.stdin)["clock"]; print(c["timezone"], c["utc_offset"], c["source"])')
+echo "    clock: $clk"
+echo "$clk" | grep -qE '^Europe/Tallinn \+0[23]00' && pass "clock in Europe/Tallinn" || fail "clock: $clk"
+
+# OMT channel outputs, received inside the container with libomt
+docker exec mvapp-$$ python3 -c 'import ctypes; ctypes.CDLL("libomt.so"); ctypes.CDLL("libvmx.so")'   && pass "libomt + libvmx load" || fail "OMT libraries don't load"
+omt_addr() { docker logs mvapp-$$ 2>&1 | grep "OMT source '$1' created" | grep -o 'omt://[^ ]*' | tail -1; }
+a1=$(omt_addr "CI CH1"); a2=$(omt_addr "CI CH2")
+echo "    OMT addresses: CH1=$a1 CH2=$a2"
+if [ -n "$a1" ]; then
+  r1=$(docker exec -i mvapp-$$ python3 - "$a1" 6 < "$(dirname "$0")/omt_recv.py" || true)
+  echo "    CH1: $r1"
+  echo "$r1" | python3 -c 'import sys,json; r=json.load(sys.stdin); sys.exit(0 if r["size"]=="1920x1080" and r["interlaced"] and 22<=r["video_fps"]<=27 and r["channels"]==2 and r["sample_rate"]==48000 and 44000<=r["audio_rate"]<=52000 else 1)'     && pass "OMT channel output: 1080i50 picture + stereo audio" || fail "OMT channel output: $r1"
+else fail "no OMT address for CI CH1"; fi
+if [ -n "$a2" ]; then
+  r2=$(docker exec -i mvapp-$$ python3 - "$a2" 4 < "$(dirname "$0")/omt_recv.py" || true)
+  echo "    CH2: $r2"
+  echo "$r2" | python3 -c 'import sys,json; r=json.load(sys.stdin); sys.exit(0 if r["video_fps"]>=3 and r["audio"]>0 else 1)'     && pass "OMT output of a dead feed sends the slate + silence" || fail "OMT slate: $r2"
+else fail "no OMT address for CI CH2"; fi
+
+# public view (optional): picture and status without login, settings still locked
+docker run -d --name mvpub-$$ -p 18081:8080 -e MV_PASSWORD="$PW" -e MV_PUBLIC_VIEW=1 "$IMG" >/dev/null
+for i in $(seq 1 30); do curl -fs http://127.0.0.1:18081/healthz >/dev/null 2>&1 && break; sleep 1; done
+c1=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/status)
+c2=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/config)
+c3=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/)
+[ "$c1" = "200" ] && [ "$c3" = "200" ] && [ "$c2" = "401" ] && pass "public view: page + status open, settings need login"   || fail "public view gave status=$c1 page=$c3 config=$c2"
 
 echo
 if [ "$fails" -eq 0 ]; then echo "All smoke tests passed"; else

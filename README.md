@@ -5,8 +5,10 @@
 
 Pulls up to 4 RTMP (or HLS/SRT) feeds, builds a labelled 2×2 grid at 1920×1080 and shows it
 **live in any web browser**: a TV or monitor in fullscreen, a laptop, or a phone, on the LAN or
-over the internet with a password. Optionally it also sends the grid to the network as **NDI**
-or **OMT**, or shows it in a local window. Each tile shows:
+over the internet with a password. Optionally it also sends the grid to the network as **OMT**
+or **NDI**, or shows it in a local window, and it can work as an **ingest server** that sends
+every channel on to the LAN as its own OMT/NDI source for vMix (see
+[Ingest outputs](#ingest-outputs)). Each tile shows:
 
 - the channel title (editable live in the web UI)
 - a tally: **LIVE** (green) / **NO SIGNAL** (red) / **CONNECTING** (amber) / **STANDBY**
@@ -17,7 +19,12 @@ or **OMT**, or shows it in a local window. Each tile shows:
   has been down, and that it keeps retrying
 
 A clock sits in the middle so a frozen picture is obvious. You can put a line of text under it
-(e.g. `TALLINN LOCAL TIME`)
+(e.g. `TALLINN LOCAL TIME`). The clock shows the time in `clock_timezone` (default
+`Europe/Tallinn`, changeable in ⚙ settings) and is corrected against internet time servers
+(`ntp_servers`, default `ee.pool.ntp.org` then `pool.ntp.org`). If no time server answers it
+shows the machine's own time. The settings panel shows which source is used and how far off
+the machine clock is. A Docker container's own clock is the host's clock; only its time zone
+was UTC, which is why it used to show the wrong hour.
 
 An empty channel is retried every 10 s (`reconnect_delay`) and keeps showing NO SIGNAL while
 retrying, so it lights up on its own as soon as someone starts streaming to it. A feed that was
@@ -58,7 +65,7 @@ move the mouse or tap:
 - **Auto / HD / SD / Mobile** picks the stream quality (Auto chooses by screen size)
 - fullscreen
 - **⚙ settings**: channel titles, stream URLs (keys hidden until you press *Show*), the text
-  under the clock, sign out. Only a tile whose URL changed reconnects. **Retry** next to a
+  under the clock and its time zone, the OMT/NDI outputs, sign out. Only a tile whose URL changed reconnects. **Retry** next to a
   URL reconnects that channel immediately, also out of standby.
 
 **On a phone in portrait** you get the picture on top and a readable list under it: tally,
@@ -113,6 +120,12 @@ below), put it behind your own reverse proxy (nginx/Traefik), or set `web.tls_ce
 address, and turn off response buffering for `/stream.mjpg` (nginx: `proxy_buffering off;`,
 which the app also requests with `X-Accel-Buffering: no`).
 
+**Public view (optional, off by default).** With `web.public_view: true` (or
+`MV_PUBLIC_VIEW=1`) the page shows the live multiview to anyone who opens it, without a login.
+Only ⚙ settings and Retry ask for the password. Stream keys are never shown to viewers either
+way. Leave it off when the page is reachable from the internet and the feeds must stay private;
+an update never turns it on by itself.
+
 Without any password the UI is open to anyone who can reach the port. That's only acceptable
 on a trusted LAN, and the log warns about it. The Docker image refuses to start without one.
 
@@ -125,12 +138,14 @@ on a trusted LAN, and the log warns about it. The Docker image refuses to start 
 | `web.trusted_proxies` | `MV_TRUSTED_PROXIES` (comma separated) | none |
 | `web.tls_cert`, `web.tls_key` | | empty (plain HTTP) |
 | `web.max_viewers` | | 20 |
+| `web.public_view` | `MV_PUBLIC_VIEW` (`1`/`0`) | false |
 
 ## Docker
 
-The image (`ghcr.io/redmoreblue/rtmp-multiview`) contains Python, ffmpeg and the app, runs as an
-unprivileged user and keeps `config.json` in the `/config` volume. NDI/OMT aren't included in
-the image; it's meant for the web multiviewer.
+The image (`ghcr.io/redmoreblue/rtmp-multiview`) contains Python, ffmpeg, the time zone
+database, the OMT libraries and the app, runs as an unprivileged user and keeps `config.json`
+in the `/config` volume. NDI isn't included (its licence doesn't allow it); see
+[Ingest outputs](#ingest-outputs) for how to add it.
 
 ```bash
 git clone https://github.com/RedMoreBlue/rtmp-multiview.git && cd rtmp-multiview
@@ -145,6 +160,31 @@ and 443 reachable from the internet (Let's Encrypt checks them). Set `MV_HTTP_BI
 in `.env` so plain-HTTP port 8080 is only reachable through Caddy. Then open the channels in
 the web UI (⚙). The config is saved to `./config/config.json`.
 
+For OMT/NDI outputs to the LAN, start it with the ingest override, which gives the container
+the host's network (needed for discovery) and more memory:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.ingest.yml up -d
+```
+
+### Why did the container stop?
+
+The app logs why it stops: `received SIGTERM - shutting down` means something stopped it from
+outside (docker stop / compose down / Portainer / Watchtower / host shutdown); a crash logs
+`fatal error` with a traceback; a crash inside a native library prints a `Fatal Python error`
+traceback. Once an hour it logs an `alive …` line with uptime, memory and channel states. If
+the log just ends without any of these, the process was killed from outside, usually for
+memory. Check right after it happens:
+
+```bash
+docker inspect -f 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}} finished={{.State.FinishedAt}}' multiview
+docker events --since 24h --filter container=multiview
+```
+
+Exit 143 or 0 = stopped on purpose; 137 with `oom=true` = out of memory (raise the limit);
+137 without = killed by something else (often the host running out of memory; in a Proxmox
+LXC check the LXC's own memory limit); 1 = Python error (see `docker logs`).
+
 Without compose:
 
 ```bash
@@ -154,7 +194,8 @@ docker run -d --name multiview --restart unless-stopped -p 8080:8080 \
 
 Every push builds the image on GitHub and runs `ci/smoke-test.sh` against it before
 publishing. The test sends a real RTMP stream through the container and checks the login,
-live status, MJPEG stream and the security checks. Release tags publish `:latest` and the
+live status, MJPEG stream, the OMT channel outputs (received inside the container), the clock,
+the public view and the security checks. Release tags publish `:latest` and the
 version tag; `main` publishes `:main`.
 
 ## System requirements
@@ -322,6 +363,48 @@ github.com/openmediatransport with .NET 8 (installed to `/opt/dotnet`). On x86 t
 CPU with AVX2. Then set `"type": "omt"` and restart. `omt_quality` can be `default`, `low`,
 `medium` or `high`.
 
+## Ingest outputs
+
+Optional, off by default. Every channel can also be sent on to the LAN as its **own** OMT or
+NDI source, so the multiviewer works as an ingest server: all international feeds (RTMP, SRT,
+HLS …) come in here, and vMix takes the ones it needs as OMT/NDI inputs. Set it per channel in
+⚙ settings → *Send this channel on to the network*: **OMT** (preferred: open source, built
+into the Docker image) or **NDI** (needs the NDI runtime), a source name, and the format.
+
+- **Format:** *As received* (default) passes the picture through at its own resolution and
+  frame rate, only decoded, no scaling. Or pick a fixed format and ffmpeg converts it:
+  `1080p50`, `1080p25`, `1080i50`, `1080p59.94`, `1080p29.97`, `1080i59.94`, `720p50`,
+  `720p59.94`, `720p25` (in the config any `WIDTHxHEIGHT` + `p`/`i` + rate works, e.g.
+  `1280x720p25`). Interlaced sources are deinterlaced first, interlaced formats are sent as
+  real interlaced frames (top field first).
+- **Audio:** all embedded channels of the first audio track, as received (stereo stays stereo,
+  5.1 stays 6 channels), 48 kHz float. A source without audio gets silence.
+- **Feed down:** the source stays up and shows a slate with the channel name, NO SIGNAL /
+  STANDBY and the reason, with silence, at 5 fps. vMix never loses the input and the picture
+  comes back by itself.
+- **Timing:** frames go out at the stream's own rate through a short buffer
+  (`"buffer_ms"`, default 300) that smooths bursty delivery. The decoding is shared with the
+  multiview tile, so a channel is pulled from the server only once.
+- Changing a channel's output type or format restarts only that channel (about 1–2 s).
+- Each output's status (format, audio channels, number of connections, errors) is shown under
+  it in the settings.
+
+In config.json it's an `"out"` block per input:
+
+```json
+{"name": "Kalev", "url": "srt://…", "out": {"type": "omt", "name": "Kalev", "format": "source"}}
+```
+
+Cost per 1080p50 channel output: about 0.3–0.5 CPU core and 100–300 MB of memory on top of the
+multiview. In Docker use `docker-compose.ingest.yml` (host network, 3 GB limit).
+
+**NDI in Docker / Linux:** download the NDI SDK for Linux from ndi.video, then copy
+`lib/x86_64-linux-gnu/libndi.so.6` into `./ndi` next to the compose files (Docker) or run
+`./install.sh --ndi` (LXC/VM). On Windows install NDI Tools or the NDI Runtime.
+
+**OMT outside Docker:** `./install.sh --omt` builds it (see [OMT](#omt)); on Windows put
+`libomt.dll` and `libvmx.dll` next to the exe.
+
 ## 6. Watching it
 
 - **Mac:** NDI Video Monitor (free, part of NDI Tools for macOS)
@@ -369,4 +452,7 @@ window. The console window next to it shows the log, and closing either one stop
 - `input_args`: extra ffmpeg input args for every feed, e.g. `["-rw_timeout", "10000000"]`
 - per-input `"args"` work the same for a single feed
 - `clock`: `false` hides the clock; `clock_caption`: text under it (also editable in the web UI)
+- `clock_timezone` (default `Europe/Tallinn`, `""` = the machine's zone), `ntp_servers`
+  (default `["ee.pool.ntp.org", "pool.ntp.org"]`, `[]` = machine clock only), `ntp_interval`
+  (s, default 900)
 - `audio_meters`: `false` disables audio metering (saves a little CPU)
