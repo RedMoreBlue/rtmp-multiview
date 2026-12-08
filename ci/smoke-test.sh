@@ -103,7 +103,8 @@ echo "$clk" | grep -qE '^Europe/Tallinn \+0[23]00' && pass "clock in Europe/Tall
 
 # OMT channel outputs, received inside the container with libomt
 docker exec mvapp-$$ python3 -c 'import ctypes; ctypes.CDLL("libomt.so"); ctypes.CDLL("libvmx.so")'   && pass "libomt + libvmx load" || fail "OMT libraries don't load"
-omt_addr() { curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; print(json.load(sys.stdin)["inputs"][int(sys.argv[1])]["out"].get("address") or "")' "$1" 2>/dev/null || true; }
+# no avahi-daemon in CI, so connect by address: omt://127.0.0.1:<port the sender listens on>
+omt_addr() { curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; o=json.load(sys.stdin)["inputs"][int(sys.argv[1])]["out"]; print("omt://127.0.0.1:%d" % o["port"] if o.get("port") else "")' "$1" 2>/dev/null || true; }
 a1=""; a2=""
 for i in $(seq 1 20); do
   a1=$(omt_addr 0); a2=$(omt_addr 1)

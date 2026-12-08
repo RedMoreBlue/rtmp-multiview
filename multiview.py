@@ -897,6 +897,46 @@ def avahi_available():
         return False
 
 
+_OMT_CREATE_LOCK = threading.Lock()
+
+
+def _own_listen_ports():
+    """TCP ports this process is listening on (Linux /proc; empty set elsewhere)."""
+    try:
+        inodes = set()
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                t = os.readlink("/proc/self/fd/" + fd)
+            except OSError:
+                continue
+            if t.startswith("socket:["):
+                inodes.add(t[8:-1])
+        ports = set()
+        for f in ("/proc/self/net/tcp", "/proc/self/net/tcp6"):
+            try:
+                with open(f) as fh:
+                    next(fh, None)
+                    for line in fh:
+                        c = line.split()
+                        if len(c) > 9 and c[3] == "0A" and c[9] in inodes:   # 0A = LISTEN
+                            ports.add(int(c[1].rsplit(":", 1)[1], 16))
+            except OSError:
+                pass
+        return ports
+    except OSError:
+        return set()
+
+
+def omt_send_create(lib, name, quality):
+    """omt_send_create + the TCP port the sender listens on (0 if unknown). libomt has no
+    call for the port, and receivers need it to connect by address when there is no mDNS."""
+    with _OMT_CREATE_LOCK:
+        before = _own_listen_ports()
+        inst = lib.omt_send_create(name.encode(), quality)
+        new = sorted(_own_listen_ports() - before) if inst else []
+    return inst, (new[0] if new else 0)
+
+
 def omt_address(lib, inst):
     try:
         buf = ctypes.create_string_buffer(1024)
@@ -991,12 +1031,13 @@ class OMTSink:
         self.lib = None
         self.inst = None
         self.n = 0
+        self.port = 0
 
     def open(self):
         if self.lib is None:
             self.lib = omt_lib(self.ocfg)
         q = self.QUALITY.get(str(self.ocfg.get("omt_quality", "default")).lower(), 0)
-        self.inst = self.lib.omt_send_create(self.ocfg["name"].encode(), q)
+        self.inst, self.port = omt_send_create(self.lib, self.ocfg["name"], q)
         if not self.inst:
             raise RuntimeError("omt_send_create failed")
         w, h, fps = self.ocfg["width"], self.ocfg["height"], self.ocfg["fps"]
@@ -1008,7 +1049,8 @@ class OMTSink:
         self.fr.AspectRatio, self.fr.ColorSpace = w / h, 709
         self.fr.DataLength = w * h * 2
         self.tick = 10_000_000 * d / n                         # OMT timestamps: 100 ns units
-        log.info("OMT source %r created %s", self.ocfg["name"], omt_address(self.lib, self.inst))
+        log.info("OMT source %r created %s%s", self.ocfg["name"], omt_address(self.lib, self.inst),
+                 f", port {self.port}" if self.port else "")
 
     def send(self, frame):
         self.fr.Data = frame.ctypes.data
@@ -1347,7 +1389,7 @@ class ChanNDI:
             raise RuntimeError("NDIlib_send_create failed")
         self.vf, self.af = NDISink.VideoFrame(), NDISink.AudioFrame()
         self._inflight = None
-        self.address = ""
+        self.address, self.port = "", 0
 
     def send_video(self, frame, w, h, n, d, inter, ts):
         vf = self.vf
@@ -1385,7 +1427,7 @@ class ChanOMT:
     def __init__(self, gcfg, name):
         self.lib = omt_lib(gcfg)
         q = OMTSink.QUALITY.get(str(gcfg.get("omt_quality", "default")).lower(), 0)
-        self.inst = self.lib.omt_send_create(name.encode(), q)
+        self.inst, self.port = omt_send_create(self.lib, name, q)
         if not self.inst:
             raise RuntimeError("omt_send_create failed")
         self.address = omt_address(self.lib, self.inst)
@@ -1435,7 +1477,7 @@ class ChannelOutput:
         self.q = deque()                  # (UYVY frame, audio samples x channels or None)
         self.apend = []                   # audio received since the last video frame
         self.type, self.name, self.format, self.preset, self.buffer_s = "off", "", "source", None, 0.3
-        self.sink, self.sink_key, self.address = None, None, ""
+        self.sink, self.sink_key, self.address, self.port = None, None, "", 0
         self.error = ""
         self.conns = None
         self.sent = self.dropped = self.underruns = 0
@@ -1633,8 +1675,9 @@ class ChannelOutput:
         kind, name = key
         gcfg = self.app.cfg["output"]
         self.sink = ChanNDI(gcfg, name) if kind == "ndi" else ChanOMT(gcfg, name)
-        self.sink_key, self.address, self.error = key, self.sink.address, ""
-        log.info("[%d] %s source %r created %s", self.inp.idx + 1, kind.upper(), name, self.address)
+        self.sink_key, self.address, self.port, self.error = key, self.sink.address, self.sink.port, ""
+        log.info("[%d] %s source %r created %s%s", self.inp.idx + 1, kind.upper(), name, self.address,
+                 f", port {self.port}" if self.port else "")
 
     def _close_sink(self):
         s, self.sink, self.sink_key, self.conns = self.sink, None, None, None
@@ -1821,7 +1864,7 @@ class ChannelOutput:
         if v:
             rate = v[3] * 2 if v[2] else v[3]
             video = f"{v[0]}x{v[1]}{'i' if v[2] else 'p'}{round(rate, 2):g}"
-        return {"type": self.type, "name": self.source_name(), "address": self.address,
+        return {"type": self.type, "name": self.source_name(), "address": self.address, "port": self.port,
                 "format": self.format, "running": self.sink is not None, "error": self.error,
                 "receivers": self.conns, "live": self.live, "video": video,
                 "audio_channels": (self.achan if self.mapped_audio else 0) if self.live else 0,
@@ -3102,7 +3145,7 @@ function outText(o){
  if(o.error)return t+': '+o.error;
  const parts=[t, o.live?(o.video+(o.audio_channels?' + '+o.audio_channels+' ch audio':' (no audio, silence)')):'sending slate (no live feed)'];
  if(o.receivers!=null)parts.push(o.receivers+' connection'+(o.receivers===1?'':'s'));
- if(o.discovery===false&&o.address)parts.push('not announced on the network, add it by address: '+o.address);
+ if(o.discovery===false&&o.port)parts.push('not announced on the network, add it in vMix by address: omt://'+location.hostname+':'+o.port);
  return parts.join(' · ');
 }
 function cardState(k,st){const c=cards[k];if(!c)return;
