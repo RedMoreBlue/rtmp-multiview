@@ -14,6 +14,9 @@ RUN for r in libomtnet libomt libvmx; do \
       echo "$r $(git -C $r rev-parse --short HEAD)"; \
     done
 RUN cd /src/libvmx/build && bash ./buildlinuxx64.sh
+# libomt links the prebuilt ../libomtnet/bin/Release/netstandard2.0/libomtnet.dll
+RUN cd /src/libomtnet && dotnet build libomtnet.sln -c Release \
+ && test -s /src/libomtnet/bin/Release/netstandard2.0/libomtnet.dll
 RUN cd /src/libomt/build && bash ./buildlinuxx64.sh
 RUN mkdir -p /out \
  && cp "$(find /src/libvmx -name libvmx.so | head -1)" /out/ \

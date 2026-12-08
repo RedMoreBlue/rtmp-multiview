@@ -88,6 +88,7 @@ if [[ $WITH_OMT -eq 1 ]]; then
     git clone --depth 1 "https://github.com/openmediatransport/$r.git" "$src/$r"
   done
   (cd "$src/libvmx/build" && bash "./buildlinux$plat.sh")
+  (cd "$src/libomtnet" && dotnet build libomtnet.sln -c Release)   # libomt links its dll
   (cd "$src/libomt/build" && bash "./buildlinux$plat.sh")
   vmx=$(find "$src/libvmx" -name libvmx.so | head -1)
   omt=$(find "$src/libomt" -path '*native*' -name libomt.so | head -1)
