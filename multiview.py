@@ -1606,7 +1606,9 @@ class AudioMonitor:
                 return
             cfg = self.inp.app.cfg
             kbps = max(32, min(320, int(cfg.get("audio_monitor_kbps") or 128)))
+            # raw input with a known format: no probing (ffmpeg 7 would wait ~5 s first)
             cmd = [cfg["ffmpeg"], "-hide_banner", "-loglevel", "error",
+                   "-probesize", "32", "-analyzeduration", "0", "-fflags", "+nobuffer",
                    "-f", "s16le", "-ar", str(self.SR), "-ac", str(self.CH), "-i", "pipe:0",
                    "-c:a", "aac", "-b:a", f"{kbps}k", "-f", "adts", "-flush_packets", "1", "pipe:1"]
             try:
