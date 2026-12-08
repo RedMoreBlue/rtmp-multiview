@@ -125,6 +125,11 @@ DEFAULT_CONFIG = {
     "ntp_servers": ["ee.pool.ntp.org", "pool.ntp.org"],
     "ntp_interval": 900,               # seconds between NTP checks
     "audio_meters": True,
+    # Listen to one channel's sound in the browser (speaker buttons on the tiles). ffmpeg
+    # makes a small 32 kHz stereo copy of each channel's audio; it is only sent while
+    # someone listens (about 1 Mbit/s per listener).
+    "audio_monitor": True,
+    "max_listeners": 20,
     # Jitter buffer per input: frames are held this long and played out at the source's own
     # frame rate, so bursty RTMP delivery looks smooth. Adds this much delay. 0 = show frames
     # as soon as they arrive (lowest latency). Per input: "buffer_ms" in that input's entry.
@@ -360,6 +365,7 @@ class Input:
             log.error("[%d] %s - channel output off", idx + 1, e)
             out = normalize_out({}, idx)
         self.chan = ChannelOutput(self, out)
+        self.monitor = AudioMonitor(self)
         self.stopping = False
         self.thread = threading.Thread(target=self._run, name=f"input{idx + 1}", daemon=True)
         self.watch = threading.Thread(target=self._watchdog, name=f"watch{idx + 1}", daemon=True)
@@ -378,6 +384,7 @@ class Input:
             self.url = url
             self._reset_buffer()
             self.chan.no_audio = False
+            self.monitor.no_audio = False
             self.failed = False
             self.standby = False
             self.down_since = 0.0
@@ -530,6 +537,7 @@ class Input:
             "info": self.info,
             "audio": self.audio_info if self.has_audio else ("no audio" if self.has_audio is False else ""),
             "has_audio": self.has_audio,
+            "monitor": self.monitor.available(),
             "levels": [round(x, 1) if x > -100 else None for x in lv],
             "fps": round(self.measured_fps, 1),
             "buffer_ms": int(self.buffer_s() * 1000),
@@ -580,7 +588,9 @@ class Input:
                   "ametadata=mode=print:key=lavfi.astats.1.Peak_level,"
                   "ametadata=mode=print:key=lavfi.astats.2.Peak_level")
             cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-af", af, "-f", "null", "-"]
-        # outputs 3/4 (ingest): full picture + all audio to local sockets for NDI/OMT
+        # output 3: small PCM copy of the audio for listening in the browser
+        cmd += self.monitor.ffmpeg_args(bool(cfg.get("audio_monitor", True)))
+        # outputs 4/5 (ingest): full picture + all audio to local sockets for NDI/OMT
         return cmd + self.chan.ffmpeg_args()
 
     def _stderr_reader(self, proc):
@@ -730,6 +740,7 @@ class Input:
                 rc = None
             reader.join(timeout=1)       # make sure all stderr lines are in before classifying
             self.chan.end_attempt()
+            self.monitor.end_attempt()
             if self.stopping:
                 break
             if self._restart:            # output settings changed: start again at once
@@ -737,11 +748,14 @@ class Input:
                 continue
             if url != self.url:          # changed by the web UI; reconnect at once
                 continue
-            if (self.chan.mapped_audio and self.has_audio is False and not was_live
+            if ((self.chan.mapped_audio or self.monitor.mapped) and self.has_audio is False
+                    and not was_live
                     and any("does not contain any stream" in ln.lower() for ln in self._lines)):
-                # the source has no audio, so ffmpeg refused the empty audio output
-                self.chan.no_audio = True
-                log.info("[%d] source has no audio - its network output sends silence", self.idx + 1)
+                # the source has no audio, so ffmpeg refused the empty audio output(s)
+                if self.chan.mapped_audio:
+                    log.info("[%d] source has no audio - its network output sends silence",
+                             self.idx + 1)
+                self.chan.no_audio = self.monitor.no_audio = True
                 continue
             if self._manual and not was_live:   # "Retry now" killed this attempt: start over
                 self._manual = False
@@ -755,6 +769,7 @@ class Input:
 
     def _fail(self, was_live):
         now = time.monotonic()
+        self.chan.no_audio = self.monitor.no_audio = False   # probe again on the next connect
         if was_live or not self.failed or not self.down_since:
             self.down_since = now
         self.failed = True
@@ -1465,6 +1480,116 @@ class ChanOMT:
         if self.inst:
             self.lib.omt_send_destroy(self.inst)
             self.inst = None
+
+
+class AudioMonitor:
+    """Sound of one channel for listening in the browser (web UI speaker buttons).
+
+    The channel's ffmpeg always writes a small copy of the audio (s16le, 32 kHz, stereo) to a
+    local socket. While nobody listens it is read and dropped; listeners get it delayed by the
+    tile's jitter buffer, so it stays in sync with the picture."""
+    SR, CH = 32000, 2
+    MAX_Q_S = 4.0
+
+    def __init__(self, inp):
+        self.inp = inp
+        self.no_audio = False
+        self.mapped = False
+        self.cv = threading.Condition()
+        self.subs = []                    # one deque of (arrival time, bytes) per listener
+        self._lsock = None
+        self.last_data = 0.0
+
+    def available(self):
+        return bool(self.mapped and self.inp.has_audio and self.inp.state == STATE_LIVE)
+
+    def ffmpeg_args(self, enabled):
+        self.end_attempt()
+        self.mapped = bool(enabled and not self.no_audio)
+        if not self.mapped:
+            return []
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        s.settimeout(0.5)
+        self._lsock = s
+        threading.Thread(target=self._reader, args=(s,), daemon=True,
+                         name=f"mon{self.inp.idx + 1}").start()
+        return ["-map", "0:a:0?", "-vn", "-sn", "-dn", "-ac", str(self.CH), "-ar", str(self.SR),
+                "-c:a", "pcm_s16le", "-f", "s16le", f"tcp://127.0.0.1:{s.getsockname()[1]}"]
+
+    def end_attempt(self):
+        s, self._lsock = self._lsock, None
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def _reader(self, lsock):
+        conn = None
+        while conn is None:
+            try:
+                conn, _ = lsock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return                    # attempt over
+        conn.settimeout(None)
+        cap = int(self.MAX_Q_S * 25)
+        try:
+            while True:
+                data = conn.recv(16384)
+                if not data:
+                    return
+                if self.subs:
+                    now = time.monotonic()
+                    with self.cv:
+                        self.last_data = now
+                        for q in self.subs:
+                            q.append((now, data))
+                            while len(q) > cap:
+                                q.popleft()
+                        self.cv.notify_all()
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def subscribe(self):
+        q = deque()
+        with self.cv:
+            self.subs.append(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.cv:
+            if q in self.subs:
+                self.subs.remove(q)
+
+    def listeners(self):
+        return len(self.subs)
+
+    def next_chunk(self, q, timeout):
+        """Audio that is due now (arrived at least the jitter-buffer delay ago), or b"" when
+        nothing came for `timeout` seconds (caller sends a little silence to keep going)."""
+        end = time.monotonic() + timeout
+        while True:
+            with self.cv:
+                while not q:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        return b""
+                    self.cv.wait(left)
+                delay = self.inp.delay_s
+                now = time.monotonic()
+                if q[0][0] + delay <= now:
+                    out = []
+                    while q and q[0][0] + delay <= now:
+                        out.append(q.popleft()[1])
+                    return b"".join(out)
+                wait = q[0][0] + delay - now
+            time.sleep(min(wait, 0.05))
 
 
 class ChannelOutput:
@@ -2563,6 +2688,12 @@ class App:
                        "render_ms": round(self.stats["render_ms"], 2),
                        "late_frames": self.stats["late_frames"]},
             "inputs": [i.status() for i in self.inputs],
+            "tiles": [[round(x / self.layout.W, 4), round(y / self.layout.H, 4),
+                       round(self.layout.vid_w / self.layout.W, 4),
+                       round(self.layout.vid_h / self.layout.H, 4)]
+                      for x, y in self.layout.video_pos],
+            "audio_monitor": bool(self.cfg.get("audio_monitor", True)),
+            "listeners": sum(i.monitor.listeners() for i in self.inputs),
             "caption": self.cfg.get("clock_caption") or "",
             "standby_retry": max(5.0, float(self.cfg.get("standby_retry") or 60)),
             "time": self.clock.strftime("%H:%M:%S"),
@@ -2934,6 +3065,19 @@ body{overflow:hidden}
 #stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
 #mv{max-width:100%;max-height:100%;display:block;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
 #list{display:none}
+#tiles{position:absolute;left:0;top:0;width:0;height:0;pointer-events:none}
+.ring{position:absolute;border:3px solid #28c85a;border-radius:2px;display:none;pointer-events:none}
+.ring.on{display:block}
+.spk{position:absolute;pointer-events:auto;padding:0;border-radius:50%;border:1px solid rgba(255,255,255,.3);background:rgba(10,10,12,.6);
+ color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:opacity .4s,background .15s;-webkit-tap-highlight-color:transparent}
+.spk svg,.spk2 svg{width:58%;height:58%;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.spk:hover{background:rgba(40,40,46,.85)}
+.spk.on,.spk2.on{background:#1f9d55;border-color:#1f9d55;opacity:1!important}
+.spk.na:not(.on){opacity:.5}
+body.idle .spk:not(.on){opacity:0;pointer-events:none}
+.spk2{width:40px;height:40px;border-radius:50%;border:1px solid var(--line);background:rgba(255,255,255,.06);color:var(--fg);padding:0;cursor:pointer;
+ display:flex;align-items:center;justify-content:center;-webkit-tap-highlight-color:transparent}
+.spk2.na:not(.on){opacity:.5}
 #hud{position:fixed;right:max(12px,env(safe-area-inset-right));bottom:max(12px,env(safe-area-inset-bottom));display:flex;gap:4px;align-items:center;
  padding:5px;border-radius:12px;background:rgba(20,21,25,.8);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);transition:opacity .4s;z-index:5}
 body.idle #hud{opacity:0;pointer-events:none}
@@ -2957,10 +3101,10 @@ select.btn{background:rgba(255,255,255,.07);appearance:none;-webkit-appearance:n
  #list{display:block;padding:10px 12px calc(84px + env(safe-area-inset-bottom))}
  #hud{left:50%;right:auto;transform:translateX(-50%)}
 }
-.row{display:grid;grid-template-columns:auto 1fr;gap:6px 10px;align-items:center;padding:12px;margin-bottom:8px;background:var(--card);border:1px solid var(--line);border-radius:10px}
+.row{display:grid;grid-template-columns:auto 1fr auto;gap:6px 10px;align-items:center;padding:12px;margin-bottom:8px;background:var(--card);border:1px solid var(--line);border-radius:10px}
 .nm{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.meta{grid-column:1/3;color:var(--mut);font-size:12.5px;word-break:break-word}
-.mt{grid-column:1/3;display:flex;gap:8px;align-items:center;font-size:11px;color:var(--mut)}
+.meta{grid-column:1/-1;color:var(--mut);font-size:12.5px;word-break:break-word}
+.mt{grid-column:1/-1;display:flex;gap:8px;align-items:center;font-size:11px;color:var(--mut)}
 .bar{flex:1;height:6px;position:relative;border-radius:3px;overflow:hidden;background:linear-gradient(90deg,#28c85a 0 70%,#f0be28 70% 90%,#eb322d 90%)}
 .bar i{position:absolute;top:0;right:0;bottom:0;width:100%;background:#26282d;transition:width .3s}
 .db{width:58px;text-align:right;font-variant-numeric:tabular-nums}
@@ -3003,7 +3147,7 @@ select.in{font-family:inherit}
 .actions{display:flex;align-items:center;gap:12px;margin:4px 0 14px}
 [hidden]{display:none!important}
 </style></head><body>
-<div id="stage"><img id="mv" alt="Multiview"></div>
+<div id="stage"><img id="mv" alt="Multiview"><div id="tiles"></div></div>
 <div id="list"></div>
 <div id="banner">Connection lost - reconnecting...</div>
 <div id="hud">
@@ -3084,16 +3228,20 @@ const rows={};
 function row(i){
  let r=rows[i.index]; if(r) return r;
  const el=document.createElement('div'); el.className='row';
- el.innerHTML='<span class="pill"></span><span class="nm"></span><div class="meta"></div>'+
+ el.innerHTML='<span class="pill"></span><span class="nm"></span><button class="spk2" type="button"></button><div class="meta"></div>'+
   '<div class="mt">1<div class="bar"><i></i></div><span class="db"></span></div><div class="mt">2<div class="bar"><i></i></div><span class="db"></span></div>';
  $('list').appendChild(el);
  r=rows[i.index]={pill:el.querySelector('.pill'),nm:el.querySelector('.nm'),meta:el.querySelector('.meta'),
-  bars:el.querySelectorAll('.bar i'),dbs:el.querySelectorAll('.db')};
+  bars:el.querySelectorAll('.bar i'),dbs:el.querySelectorAll('.db'),spk:el.querySelector('.spk2')};
+ r.spk.onclick=()=>monitor(i.index);
+ spkButtons(i.index).push(r.spk);
  return r;
 }
 const dur=s=>{const h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+'h ':'')+(h||m?m+'m ':'')+x+'s'};
 function render(s){
+ monAllowed=s.audio_monitor!==false; tiles=s.tiles||tiles;
  s.inputs.forEach(i=>{
+  monInfo[i.index]={ok:!!i.monitor,name:i.name,live:i.state==='live',audio:i.has_audio};
   const r=row(i); r.pill.className='pill '+i.state; r.pill.textContent=LABEL[i.state]||i.state; r.nm.textContent=i.name;
   let m='';
   if(i.state==='live') m=[i.info,i.audio,i.fps+' fps','live '+dur(i.live_for)].filter(Boolean).join(' · ');
@@ -3109,6 +3257,7 @@ function render(s){
    r.bars[c].style.width=(100-(v===null?0:Math.max(0,Math.min(100,(v+60)/60*100))))+'%';
    r.dbs[c].textContent=i.state!=='live'?'':(i.has_audio===false?'no audio':(v===null?'silent':v.toFixed(1)+' dB'))});
  });
+ placeTiles(); spkUpdate();
  const o=s.output;
  if(s.session){sess=s.session;$('logout').hidden=!sess.logged_in}
  const k=s.clock;
@@ -3118,6 +3267,107 @@ function render(s){
  $('sysinfo').textContent='Mode: '+s.mode+' · '+s.rate+' fps · viewers: '+s.viewers+
   ' · network output: '+(o.enabled?(o.type.toUpperCase()+' '+(o.running?'running':'NOT running')+(o.connections!=null?' ('+o.connections+' receivers)':'')):'off');
 }
+// ---- audio monitoring: listen to one channel at a time -------------------------------
+const SPK_OFF='<svg viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M22 9l-6 6M16 9l6 6"/></svg>';
+const SPK_ON='<svg viewBox="0 0 24 24"><path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
+let tiles=null, monAllowed=true;
+const monInfo={}, spkBy={}, tileEls={};
+const mon={ch:0,ctl:null,ctx:null,gain:null,next:0,srcs:new Set()};
+function spkButtons(ch){return spkBy[ch]||(spkBy[ch]=[])}
+function placeTiles(){
+ const box=$('tiles'), img=$('mv');
+ if(!tiles||!monAllowed||!img.naturalWidth){box.hidden=true;return}
+ const sr=$('stage').getBoundingClientRect(), ir=img.getBoundingClientRect();
+ box.hidden=false;
+ Object.assign(box.style,{left:(ir.left-sr.left)+'px',top:(ir.top-sr.top)+'px',width:ir.width+'px',height:ir.height+'px'});
+ tiles.forEach((t,k)=>{
+  const ch=k+1; let e=tileEls[ch];
+  if(!e){
+   const ring=document.createElement('div'); ring.className='ring';
+   const b=document.createElement('button'); b.type='button'; b.className='spk';
+   b.onclick=ev=>{ev.stopPropagation();monitor(ch)}; b.ondblclick=ev=>ev.stopPropagation();
+   box.appendChild(ring); box.appendChild(b); spkButtons(ch).push(b);
+   e=tileEls[ch]={ring,b}; spkUpdate();
+  }
+  const x=t[0]*ir.width, y=t[1]*ir.height, w=t[2]*ir.width, h=t[3]*ir.height;
+  const sz=Math.round(Math.max(26,Math.min(46,w*.075))), m=Math.round(Math.max(4,w*.02));
+  Object.assign(e.ring.style,{left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
+  Object.assign(e.b.style,{left:(x+m)+'px',top:(y+m)+'px',width:sz+'px',height:sz+'px'});
+ });
+}
+$('mv').addEventListener('load',placeTiles); addEventListener('resize',placeTiles);
+function spkUpdate(){
+ for(const ch in spkBy){
+  const n=+ch, on=mon.ch===n, inf=monInfo[n]||{};
+  const why=!inf.live?' (no signal right now)':(inf.audio===false?' (this feed has no audio)':'');
+  spkBy[ch].forEach(b=>{
+   b.hidden=!monAllowed;
+   if(b.classList.contains('on')!==on||!b.innerHTML)b.innerHTML=on?SPK_ON:SPK_OFF;
+   b.classList.toggle('on',on); b.classList.toggle('na',!inf.ok);
+   b.setAttribute('aria-pressed',on?'true':'false');
+   const t=(on?'Listening to ':'Listen to ')+(inf.name||'channel '+n)+(on?' - click to mute':why)+' ['+n+']';
+   b.title=t; b.setAttribute('aria-label',t);
+  });
+  if(tileEls[n])tileEls[n].ring.classList.toggle('on',on);
+ }
+}
+function stopMon(){
+ mon.ch=0; if(mon.ctl){mon.ctl.abort();mon.ctl=null}
+ mon.srcs.forEach(x=>{try{x.stop()}catch(e){}}); mon.srcs.clear(); mon.next=0;
+ if(mon.ctx&&mon.ctx.state==='running')mon.ctx.suspend().catch(()=>{});
+ spkUpdate();
+}
+function monitor(ch){
+ if(!monAllowed)return;
+ if(mon.ch===ch){stopMon();return}      // same channel again = mute
+ stopMon();                              // only one channel at a time
+ const AC=window.AudioContext||window.webkitAudioContext;
+ if(!AC){alert('This browser cannot play the audio.');return}
+ if(!mon.ctx){mon.ctx=new AC();mon.gain=mon.ctx.createGain();mon.gain.connect(mon.ctx.destination)}
+ try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}   // iPhone: sound even with the silent switch on
+ mon.ctx.resume().catch(()=>{});         // has to happen inside the click
+ mon.ch=ch; mon.ctl=new AbortController(); spkUpdate();
+ pump(ch,mon.ctl.signal);
+}
+function play(pcm,rate,nch){
+ const ctx=mon.ctx, n=Math.floor(pcm.length/nch); if(!n)return;
+ const now=ctx.currentTime;
+ if(mon.next>now+0.9)return;             // too far ahead (clock drift): drop this piece
+ const buf=ctx.createBuffer(nch,n,rate);
+ for(let c=0;c<nch;c++){const d=buf.getChannelData(c);for(let i=0,j=c;i<n;i++,j+=nch)d[i]=pcm[j]/32768}
+ if(mon.next<now+0.03)mon.next=now+0.25; // start, or ran dry: build up a short buffer again
+ const src=ctx.createBufferSource(); src.buffer=buf; src.connect(mon.gain);
+ src.onended=()=>mon.srcs.delete(src); mon.srcs.add(src);
+ src.start(mon.next); mon.next+=n/rate;
+}
+const fmtNum=(f,k,d)=>{const m=new RegExp(k+'=([0-9]+)').exec(f);return m?+m[1]:d};
+async function pump(ch,sig){
+ while(mon.ch===ch&&!sig.aborted){
+  try{
+   const r=await fetch('audio?ch='+ch,{cache:'no-store',signal:sig});
+   if(r.status===401){stopMon();location.replace('login');return}
+   if(!r.ok||!r.body)throw new Error(r.status);
+   const f=r.headers.get('X-Audio-Format')||'', rate=fmtNum(f,'rate',32000), nch=fmtNum(f,'channels',2);
+   const rd=r.body.getReader(), fb=2*nch, minB=fb*Math.round(rate*.04);
+   let pend=new Uint8Array(0);
+   for(;;){
+    const {value,done}=await rd.read(); if(done||sig.aborted)break;
+    const a=new Uint8Array(pend.length+value.length); a.set(pend); a.set(value,pend.length);
+    if(a.length<minB){pend=a;continue}
+    const use=a.length-a.length%fb;
+    play(new Int16Array(a.buffer.slice(0,use)),rate,nch); pend=a.slice(use);
+   }
+  }catch(e){ if(sig.aborted)return; }
+  await new Promise(res=>setTimeout(res,1000));   // connection dropped: reconnect while still selected
+ }
+}
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden&&mon.ch&&mon.ctx)mon.ctx.resume().catch(()=>{}) });
+addEventListener('keydown',e=>{
+ if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT'||e.ctrlKey||e.metaKey||e.altKey)return;
+ if(e.key>='1'&&e.key<='4')monitor(+e.key);
+ else if((e.key==='m'||e.key==='M'||e.key==='0')&&mon.ch)stopMon();
+});
+
 let failed=false, boot=null;
 async function poll(){
  try{
@@ -3246,6 +3496,7 @@ MANIFEST = json.dumps({"name": "RTMP Multiview", "short_name": "Multiview", "sta
 def make_handler(app, auth, proxies, tls):
     wcfg = app.cfg["web"]
     max_viewers = int(wcfg.get("max_viewers") or 20)
+    max_listeners = int(app.cfg.get("max_listeners") or 20)
 
     class H(BaseHTTPRequestHandler):
         server_version = "multiview"
@@ -3366,10 +3617,13 @@ def make_handler(app, auth, proxies, tls):
                 return self._redirect("./") if s else self._page(LOGIN_PAGE)
             if path in ("/", "/index.html"):
                 return self._page(VIEWER_PAGE) if (s or auth.public) else self._redirect("login")
-            if not s and not (auth.public and path in ("/stream.mjpg", "/snapshot.jpg", "/api/status")):
+            if not s and not (auth.public and path in ("/stream.mjpg", "/snapshot.jpg", "/api/status",
+                                                       "/audio")):
                 return self._json(401, {"error": "login required"})
             if path == "/stream.mjpg":
                 return self._stream()
+            if path == "/audio":
+                return self._audio()
             if path == "/snapshot.jpg":
                 return self._send(200, app.snapshot_jpeg(), "image/jpeg")
             if path == "/api/status":
@@ -3462,6 +3716,47 @@ def make_handler(app, auth, proxies, tls):
                 pass
             finally:
                 ps.release()
+
+        def _audio(self):
+            """Raw PCM (s16le, 32 kHz, stereo) of one channel, for the speaker buttons."""
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            ch = dict(p.split("=", 1) for p in qs.split("&") if "=" in p).get("ch", "")
+            if not app.cfg.get("audio_monitor", True):
+                return self._send(404, b"audio monitoring is off", "text/plain")
+            if not ch.isdigit() or not 1 <= int(ch) <= len(app.inputs):
+                return self._send(400, b"ch must be 1..4", "text/plain")
+            if sum(i.monitor.listeners() for i in app.inputs) >= max_listeners:
+                return self._send(503, b"too many listeners", "text/plain")
+            mon = app.inputs[int(ch) - 1].monitor
+            token = self._token()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-Audio-Format", f"s16le;rate={mon.SR};channels={mon.CH}")
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self._common_headers()
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            q = mon.subscribe()
+            silence = bytes(mon.SR * mon.CH * 2 // 10)        # 100 ms
+            try:
+                self.connection.settimeout(20)
+                checked = time.monotonic()
+                while not app.stopping.is_set():
+                    data = mon.next_chunk(q, 1.0) or silence    # keeps the line (and player) alive
+                    now = time.monotonic()
+                    if now - checked > 10:                      # stop when logged out / expired
+                        checked = now
+                        if not auth.open and not auth.public and not auth.session(token, touch=False):
+                            break
+                    self.wfile.write(data)
+                    self.wfile.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                mon.unsubscribe(q)
 
     return H
 

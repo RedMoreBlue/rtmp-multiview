@@ -57,6 +57,8 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/status")
 [ "$code" = "401" ] && pass "status needs login" || fail "status without login gave $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/stream.mjpg?p=mobile")
 [ "$code" = "401" ] && pass "stream needs login" || fail "stream without login gave $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$BASE/audio?ch=1")
+[ "$code" = "401" ] && pass "audio needs login" || fail "audio without login gave $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "{\"password\":\"$PW\"}" "$BASE/api/login")
 [ "$code" = "403" ] && pass "login without X-MV header refused" || fail "CSRF check gave $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-MV: 1' -H 'Content-Type: application/json' -d '{"password":"wrong"}' "$BASE/api/login")
@@ -83,6 +85,18 @@ code=$(curl -s -b "$JAR" -o "$CFG/retry.json" -w '%{http_code}' -H 'X-MV: 1' -H 
 [ "$code" = "200" ] && grep -q '"ok": true' "$CFG/retry.json" && pass "retry an offline channel" || fail "retry gave $code $(cat "$CFG/retry.json")"
 code=$(curl -s -b "$JAR" -o "$CFG/retry.json" -w '%{http_code}' -H 'X-MV: 1' -H 'Content-Type: application/json' -d '{"index":1}' "$BASE/api/retry")
 [ "$code" = "200" ] && grep -q '"ok": false' "$CFG/retry.json" && pass "retry on a live channel is a no-op" || fail "retry on live gave $code $(cat "$CFG/retry.json")"
+
+# audio monitoring: channel 1's sound (the 700 Hz test tone) as PCM for the speaker button
+curl -s -b "$JAR" --max-time 4 "$BASE/audio?ch=1" -o "$CFG/audio.pcm" || true
+mon=$(docker exec -i mvapp-$$ python3 -c '
+import sys, numpy as np
+d = sys.stdin.buffer.read()
+a = np.frombuffer(d[-64000:], np.int16).reshape(-1, 2)[:, 0].astype(float)
+f = np.argmax(np.abs(np.fft.rfft(a))) * 32000 / len(a) if len(a) > 8000 else 0
+print(len(d), round(f), int(np.abs(a).max()) if len(a) else 0)' < "$CFG/audio.pcm" 2>/dev/null || echo "0 0 0")
+echo "    audio monitor: bytes freq peak = $mon"
+read -r abytes afreq apeak <<< "$mon"
+[ "$abytes" -ge 250000 ] && [ "$afreq" -ge 680 ] && [ "$afreq" -le 720 ] && [ "$apeak" -ge 500 ]   && pass "audio monitor delivers channel 1's tone" || fail "audio monitor: $mon"
 
 cfgcode=$(curl -s -b "$JAR" -o "$CFG/cfg.json" -w '%{http_code}' "$BASE/api/config")
 [ "$cfgcode" = "200" ] && grep -q "$KEY" "$CFG/cfg.json" && pass "settings readable after login (single password)" || fail "api/config gave $cfgcode"

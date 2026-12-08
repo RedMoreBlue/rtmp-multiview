@@ -68,8 +68,18 @@ move the mouse or tap:
   under the clock and its time zone, the OMT/NDI outputs, sign out. Only a tile whose URL changed reconnects. **Retry** next to a
   URL reconnects that channel immediately, also out of standby.
 
+**Listening to a channel:** every tile has a speaker button in its top-left corner (keys
+**1**–**4**). Press it to hear that channel's sound; the tile gets a green frame. Only one
+channel plays at a time: pressing another channel's speaker switches over and the first one
+goes quiet. Press the same speaker again (or **M**) to mute. It's per device, so everybody
+listens to what they want. The sound is kept in sync with the picture (it is delayed by the
+same jitter buffer), and costs about 1 Mbit/s while listening (32 kHz stereo). A dimmed
+speaker means the channel has no signal or no audio right now. On iPhone the sound plays
+even with the silent switch on (iOS 17+). `"audio_monitor": false` turns the buttons off,
+`"max_listeners"` (20) limits simultaneous listeners.
+
 **On a phone in portrait** you get the picture on top and a readable list under it: tally,
-name, codec/resolution/fps and audio bars per channel. Turn the phone sideways for the full
+name, speaker button, codec/resolution/fps and audio bars per channel. Turn the phone sideways for the full
 picture. On iPhone use *Share → Add to Home Screen* for a fullscreen app-like view (iOS
 doesn't allow the fullscreen button for web pages). The page keeps the screen awake while it's
 open.
