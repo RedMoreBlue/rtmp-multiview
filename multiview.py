@@ -856,7 +856,45 @@ def omt_lib(ocfg):
             except AttributeError:
                 pass
             _LIBS["omt"] = lib
+            _LIBS["omt_mdns"] = mdns = avahi_available()
+            if mdns is False:
+                log.warning("OMT: no avahi-daemon reachable, so OMT sources are not announced on "
+                            "the network (mDNS). Receivers can still add them by address "
+                            "(omt://host:port), or see README \"Ingest outputs\" for discovery.")
+            elif mdns:
+                log.info("OMT: sources are announced on the network via avahi (mDNS)")
         return lib
+
+
+def avahi_available():
+    """Linux: True if an avahi-daemon is reachable (OMT announces its sources via mDNS),
+    False if not. None on other systems (they have their own discovery)."""
+    if IS_WIN or sys.platform == "darwin":
+        return None
+    try:
+        common = ctypes.CDLL("libavahi-common.so.3")
+        client = ctypes.CDLL("libavahi-client.so.3")
+        cbtype = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
+        cb = cbtype(lambda *a: None)
+        common.avahi_simple_poll_new.restype = ctypes.c_void_p
+        common.avahi_simple_poll_get.restype = ctypes.c_void_p
+        common.avahi_simple_poll_get.argtypes = [ctypes.c_void_p]
+        common.avahi_simple_poll_free.argtypes = [ctypes.c_void_p]
+        client.avahi_client_new.restype = ctypes.c_void_p
+        client.avahi_client_new.argtypes = [ctypes.c_void_p, ctypes.c_int, cbtype, ctypes.c_void_p,
+                                            ctypes.POINTER(ctypes.c_int)]
+        client.avahi_client_free.argtypes = [ctypes.c_void_p]
+        sp = common.avahi_simple_poll_new()
+        if not sp:
+            return False
+        err = ctypes.c_int()
+        c = client.avahi_client_new(common.avahi_simple_poll_get(sp), 0, cb, None, ctypes.byref(err))
+        if c:
+            client.avahi_client_free(c)
+        common.avahi_simple_poll_free(sp)
+        return bool(c)
+    except (OSError, AttributeError):
+        return False
 
 
 def omt_address(lib, inst):
@@ -1787,7 +1825,8 @@ class ChannelOutput:
                 "format": self.format, "running": self.sink is not None, "error": self.error,
                 "receivers": self.conns, "live": self.live, "video": video,
                 "audio_channels": (self.achan if self.mapped_audio else 0) if self.live else 0,
-                "sent": self.sent, "dropped": self.dropped, "underruns": self.underruns}
+                "sent": self.sent, "dropped": self.dropped, "underruns": self.underruns,
+                "discovery": _LIBS.get("omt_mdns") if self.type == "omt" else None}
 
 
 # ----------------------------------------------------------------------------
@@ -3063,6 +3102,7 @@ function outText(o){
  if(o.error)return t+': '+o.error;
  const parts=[t, o.live?(o.video+(o.audio_channels?' + '+o.audio_channels+' ch audio':' (no audio, silence)')):'sending slate (no live feed)'];
  if(o.receivers!=null)parts.push(o.receivers+' connection'+(o.receivers===1?'':'s'));
+ if(o.discovery===false&&o.address)parts.push('not announced on the network, add it by address: '+o.address);
  return parts.join(' · ');
 }
 function cardState(k,st){const c=cards[k];if(!c)return;

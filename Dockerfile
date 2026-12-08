@@ -5,7 +5,7 @@
 # --- OMT (Open Media Transport, MIT licence): libvmx codec + libomt, built from source -------
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS omt
 RUN apt-get update \
- && apt-get install -y --no-install-recommends clang zlib1g-dev git ca-certificates \
+ && apt-get install -y --no-install-recommends clang zlib1g-dev git ca-certificates python3 \
  && rm -rf /var/lib/apt/lists/*
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1
 WORKDIR /src
@@ -14,6 +14,9 @@ RUN for r in libomtnet libomt libvmx; do \
       echo "$r $(git -C $r rev-parse --short HEAD)"; \
     done
 RUN cd /src/libvmx/build && bash ./buildlinuxx64.sh
+# mDNS discovery is optional: without a reachable avahi-daemon OMT still works by address
+COPY tools/patch_libomtnet.py /src/
+RUN python3 /src/patch_libomtnet.py /src/libomtnet
 # libomt links the prebuilt ../libomtnet/bin/Release/netstandard2.0/libomtnet.dll
 RUN cd /src/libomtnet && dotnet build libomtnet.sln -c Release \
  && test -s /src/libomtnet/bin/Release/netstandard2.0/libomtnet.dll
@@ -34,7 +37,7 @@ LABEL org.opencontainers.image.source="https://github.com/RedMoreBlue/rtmp-multi
 RUN apt-get update \
  && icu=$(apt-cache search --names-only '^libicu[0-9]+$' | awk '{print $1}' | sort -V | tail -1) \
  && apt-get install -y --no-install-recommends \
-      python3 python3-numpy python3-pil ffmpeg fonts-dejavu-core ca-certificates tzdata $icu \
+      python3 python3-numpy python3-pil ffmpeg fonts-dejavu-core ca-certificates tzdata libavahi-client3 $icu \
  && rm -rf /var/lib/apt/lists/*
 
 # OMT libraries (used only when an OMT output is switched on; needs a CPU with AVX2)

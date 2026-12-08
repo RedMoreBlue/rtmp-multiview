@@ -76,7 +76,7 @@ if [[ $WITH_OMT -eq 1 ]]; then
     *) echo "unsupported arch $arch"; exit 1 ;;
   esac
   icu=$(apt-cache search --names-only '^libicu[0-9]+$' | awk '{print $1}' | sort -V | tail -1)
-  apt-get install -y --no-install-recommends git clang zlib1g-dev $icu
+  apt-get install -y --no-install-recommends git clang zlib1g-dev libavahi-client3 avahi-daemon $icu
   if [[ ! -x /opt/dotnet/dotnet ]]; then
     curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
     bash /tmp/dotnet-install.sh --channel 8.0 --install-dir /opt/dotnet
@@ -88,6 +88,8 @@ if [[ $WITH_OMT -eq 1 ]]; then
     git clone --depth 1 "https://github.com/openmediatransport/$r.git" "$src/$r"
   done
   (cd "$src/libvmx/build" && bash "./buildlinux$plat.sh")
+  # mDNS discovery optional (no avahi-daemon -> OMT still works by address instead of aborting)
+  python3 "$(dirname "$(readlink -f "$0")")/tools/patch_libomtnet.py" "$src/libomtnet"
   (cd "$src/libomtnet" && dotnet build libomtnet.sln -c Release)   # libomt links its dll
   (cd "$src/libomt/build" && bash "./buildlinux$plat.sh")
   vmx=$(find "$src/libvmx" -name libvmx.so | head -1)

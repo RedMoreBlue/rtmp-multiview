@@ -359,8 +359,9 @@ connected.
 
 OMT (Open Media Transport) is open source (MIT) and vMix receives it natively. No prebuilt
 Linux library exists, so `./install.sh --omt` builds `libvmx` + `libomt` from
-github.com/openmediatransport with .NET 8 (installed to `/opt/dotnet`). On x86 this needs a
-CPU with AVX2. Then set `"type": "omt"` and restart. `omt_quality` can be `default`, `low`,
+github.com/openmediatransport with .NET 8 (installed to `/opt/dotnet`) and installs
+`avahi-daemon`, which announces the sources on the LAN (mDNS). On x86 this needs a CPU with
+AVX2. Then set `"type": "omt"` and restart. `omt_quality` can be `default`, `low`,
 `medium` or `high`.
 
 ## Ingest outputs
@@ -401,6 +402,13 @@ multiview. In Docker use `docker-compose.ingest.yml` (host network, 3 GB limit).
 **NDI in Docker / Linux:** download the NDI SDK for Linux from ndi.video, then copy
 `lib/x86_64-linux-gnu/libndi.so.6` into `./ndi` next to the compose files (Docker) or run
 `./install.sh --ndi` (LXC/VM). On Windows install NDI Tools or the NDI Runtime.
+
+**OMT discovery (Linux/Docker):** OMT announces its sources on the LAN through an
+avahi-daemon. `docker-compose.ingest.yml` uses the host's one (install it on the host with
+`apt install avahi-daemon`); `install.sh --omt` installs it. Without a daemon OMT still works,
+but the sources don't show up in vMix's list by themselves: add them by the address shown
+under the channel in the settings (e.g. `omt://server:6400`). The log says which applies at
+start-up.
 
 **OMT outside Docker:** `./install.sh --omt` builds it (see [OMT](#omt)); on Windows put
 `libomt.dll` and `libvmx.dll` next to the exe.

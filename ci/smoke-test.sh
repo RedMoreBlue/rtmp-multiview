@@ -111,6 +111,7 @@ for i in $(seq 1 20); do
   sleep 1
 done
 echo "    OMT addresses: CH1=$a1 CH2=$a2"
+docker logs mvapp-$$ 2>&1 | grep -q "no avahi-daemon reachable" && pass "OMT without avahi-daemon: warns, keeps working by address" || fail "no avahi warning in the log"
 if [ -z "$a1" ] || [ -z "$a2" ]; then
   curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; [print("    out", i["index"], i.get("out")) for i in json.load(sys.stdin)["inputs"]]' || true
   docker logs mvapp-$$ 2>&1 | grep -iE "omt|ndi|output|error|Traceback" | tail -30 || true
