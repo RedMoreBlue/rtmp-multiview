@@ -103,9 +103,18 @@ echo "$clk" | grep -qE '^Europe/Tallinn \+0[23]00' && pass "clock in Europe/Tall
 
 # OMT channel outputs, received inside the container with libomt
 docker exec mvapp-$$ python3 -c 'import ctypes; ctypes.CDLL("libomt.so"); ctypes.CDLL("libvmx.so")'   && pass "libomt + libvmx load" || fail "OMT libraries don't load"
-omt_addr() { docker logs mvapp-$$ 2>&1 | grep "OMT source '$1' created" | grep -o 'omt://[^ ]*' | tail -1; }
-a1=$(omt_addr "CI CH1"); a2=$(omt_addr "CI CH2")
+omt_addr() { curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; print(json.load(sys.stdin)["inputs"][int(sys.argv[1])]["out"].get("address") or "")' "$1" 2>/dev/null || true; }
+a1=""; a2=""
+for i in $(seq 1 20); do
+  a1=$(omt_addr 0); a2=$(omt_addr 1)
+  [ -n "$a1" ] && [ -n "$a2" ] && break
+  sleep 1
+done
 echo "    OMT addresses: CH1=$a1 CH2=$a2"
+if [ -z "$a1" ] || [ -z "$a2" ]; then
+  curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; [print("    out", i["index"], i.get("out")) for i in json.load(sys.stdin)["inputs"]]' || true
+  docker logs mvapp-$$ 2>&1 | grep -iE "omt|ndi|output|error|Traceback" | tail -30 || true
+fi
 if [ -n "$a1" ]; then
   r1=$(docker exec -i mvapp-$$ python3 - "$a1" 6 < "$(dirname "$0")/omt_recv.py" || true)
   echo "    CH1: $r1"
