@@ -143,6 +143,23 @@ if [ -n "$a2" ]; then
   echo "$r2" | python3 -c 'import sys,json; r=json.load(sys.stdin); sys.exit(0 if r["video_fps"]>=3 and r["audio"]>0 else 1)'     && pass "OMT output of a dead feed sends the slate + silence" || fail "OMT slate: $r2"
 else fail "no OMT address for CI CH2"; fi
 
+# monitoring: health URLs for Uptime Kuma, event history, log file
+h1=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health")
+h2=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health?ch=1")
+h3=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health?ch=2")
+h4=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health?feeds=1")
+[ "$h1" = 200 ] && [ "$h2" = 200 ] && [ "$h3" = 503 ] && [ "$h4" = 503 ] \
+  && pass "health: program ok, live CH1 ok, dead CH2 and feeds=1 report 503" \
+  || fail "health codes: all=$h1 ch1=$h2 ch2=$h3 feeds=$h4"
+curl -s "$BASE/health" | grep -q "$KEY" && fail "stream key in /health" || pass "no stream key in /health"
+ev=$(curl -s -b "$JAR" "$BASE/api/events")
+echo "$ev" | python3 -c 'import sys,json; t=[e["text"] for e in json.load(sys.stdin)["events"]]; sys.exit(0 if any(x.startswith("Started") for x in t) and any("CI live" in x and "live" in x for x in t) else 1)' \
+  && pass "event history: start + channel live" || fail "events: $ev"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/events")" = 401 ] && pass "events need login" || fail "events open without login"
+docker exec mvapp-$$ sh -c 'test -s /config/logs/multiview.log && test -s /config/logs/events.jsonl' \
+  && pass "log file + event file in /config/logs" || fail "no log files in /config/logs"
+docker exec mvapp-$$ grep -q "$KEY" /config/logs/multiview.log && fail "stream key in log file" || pass "stream key not in log file"
+
 # public view (optional): picture and status without login, settings still locked
 docker run -d --name mvpub-$$ -p 18081:8080 -e MV_PASSWORD="$PW" -e MV_PUBLIC_VIEW=1 "$IMG" >/dev/null
 for i in $(seq 1 30); do curl -fs http://127.0.0.1:18081/healthz >/dev/null 2>&1 && break; sleep 1; done

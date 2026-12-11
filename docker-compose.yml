@@ -19,6 +19,8 @@ services:
       MV_ADMIN_PASSWORD: ${MV_ADMIN_PASSWORD:-}
       # 1 = the multiview is visible without login (settings still need the password)
       MV_PUBLIC_VIEW: ${MV_PUBLIC_VIEW:-0}
+      # chat webhook for alerts (Slack/Discord/Teams); also settable in the web UI
+      MV_ALERT_WEBHOOK: ${MV_ALERT_WEBHOOK:-}
       # time zone of the log lines (the on-screen clock has its own setting in the web UI)
       TZ: ${TZ:-Europe/Tallinn}
       # only X-Forwarded-* headers from the Caddy container are believed

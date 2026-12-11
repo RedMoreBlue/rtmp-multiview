@@ -8,12 +8,6 @@
     "fps": 50,
     "omt_quality": "default"
   },
-  "display": {
-    "enabled": "auto",
-    "fullscreen": false,
-    "width": 1280,
-    "height": 720
-  },
   "web": {
     "bind": "0.0.0.0",
     "port": 8080,
@@ -23,7 +17,14 @@
     "admin_minutes": 30,
     "trusted_proxies": [],
     "max_viewers": 20,
-    "public_view": false
+    "public_view": false,
+    "health_public": true
+  },
+  "alerts": {
+    "webhook_url": "",
+    "after_s": 30,
+    "on_recovery": true,
+    "on_start": true
   },
   "input_args": [],
   "connect_timeout": 15,

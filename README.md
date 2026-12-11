@@ -6,9 +6,12 @@
 Pulls up to 4 RTMP (or HLS/SRT) feeds, builds a labelled 2×2 grid at 1920×1080 and shows it
 **live in any web browser**: a TV or monitor in fullscreen, a laptop, or a phone, on the LAN or
 over the internet with a password. Optionally it also sends the grid to the network as **OMT**
-or **NDI**, or shows it in a local window, and it can work as an **ingest server** that sends
-every channel on to the LAN as its own OMT/NDI source for vMix (see
-[Ingest outputs](#ingest-outputs)). Each tile shows:
+or **NDI**, and it can work as an **ingest server** that sends every channel on to the LAN as
+its own OMT/NDI source for vMix (see [Ingest outputs](#ingest-outputs)).
+
+The program is a **server without a window**: on every platform (Docker, Linux, the Windows
+exe) you start it and then do everything in the browser at `http://<host>:8080/` (on the same
+machine: `http://localhost:8080/`). Each tile shows:
 
 - the channel title (editable live in the web UI)
 - a tally: **LIVE** (green) / **NO SIGNAL** (red) / **CONNECTING** (amber) / **STANDBY**
@@ -46,8 +49,8 @@ itself** when a stream starts. Nothing ever needs to be woken by hand.
 | any feed live | full 50 fps | see below |
 
 A "check" is one short ffmpeg connection attempt to the stream URL, which costs practically
-nothing. With `"output": {"enabled": false}` and no window, it composes only for the web
-preview and uses about 2%. Set `standby_after` to `0` to never go to standby.
+nothing. With `"output": {"enabled": false}` it composes only for the web preview and uses
+about 2%. Set `standby_after` to `0` to never go to standby.
 
 To test a stream right away without waiting for the next check, press **Retry** next to the
 channel's URL in ⚙ settings. It connects at once and takes the channel out of standby. It
@@ -180,6 +183,30 @@ the host's network (needed for discovery) and more memory:
 docker compose -f docker-compose.yml -f docker-compose.ingest.yml up -d
 ```
 
+### Reaching it from the network
+
+No extra environment settings are needed. The default compose file publishes port 8080 on
+all of the host's addresses (`MV_HTTP_BIND=0.0.0.0`), so other machines open
+`http://<server>:8080/`. Only `MV_PASSWORD` is required. If it doesn't open:
+
+- the host firewall must allow TCP 8080 (`ufw allow 8080/tcp`, or your company firewall);
+- `MV_HTTP_BIND` in `.env` must not be `127.0.0.1` (that's only for use behind Caddy);
+- with `docker-compose.ingest.yml` the container uses the host's network directly, so the
+  `ports:` mapping doesn't apply and the web UI listens on the host's port 8080. Then also allow
+  **UDP 5353** (mDNS discovery), **TCP 6400–6600** (OMT) and **TCP 5960–6100** (NDI).
+  vMix only lists OMT/NDI sources it discovers itself, so the ingest compose (host network) is
+  required for them to show up. On a normal bridged Docker network the settings show a warning
+  under each output.
+
+| variable | meaning |
+|----------|---------|
+| `MV_PASSWORD` | web password (required; plain or a hash from `--hash-password`) |
+| `MV_ADMIN_PASSWORD` | optional separate password for the settings |
+| `MV_PUBLIC_VIEW` | `1` = the multiview is visible without login |
+| `MV_HTTP_BIND` | address port 8080 is published on (default all) |
+| `MV_ALERT_WEBHOOK` | chat webhook for alerts (see [Monitoring](#monitoring-logs-and-alerts)) |
+| `TZ` | time zone of the log lines |
+
 ### Why did the container stop?
 
 The app logs why it stops: `received SIGTERM - shutting down` means something stopped it from
@@ -228,37 +255,28 @@ busiest day you expect.
 
 | deployment | minimum (1–2 live feeds) | recommended (4 live feeds at once) |
 |------------|--------------------------|-----------------------------------|
-| **Windows PC, 24/7, window + NDI/OMT** | 4-core CPU from ~2016 (Intel 6th gen i5 / Ryzen 1000), 8 GB RAM, gigabit Ethernet, Windows 10/11 | 4-core/8-thread from ~2018+ (Intel 8th gen i5 / Ryzen 3000), 8 GB RAM |
+| **Windows PC, 24/7, NDI/OMT** | 4-core CPU from ~2016 (Intel 6th gen i5 / Ryzen 1000), 8 GB RAM, gigabit Ethernet, Windows 10/11 | 4-core/8-thread from ~2018+ (Intel 8th gen i5 / Ryzen 3000), 8 GB RAM |
 | **Headless Linux (Proxmox LXC/VM)** | 2 vCPU, 512 MB RAM, 2 GB disk | 4 vCPU, 1 GB RAM (+3 GB disk temporarily if you build OMT) |
-| **Linux desktop, fullscreen on a TV** | 2-core/4-thread with Intel GPU decoding (`"hwaccel": "vaapi"`), 4 GB RAM | 4 cores, or `"fps": 25` on a dual-core |
 
 Notes:
 - All of them need **wired gigabit Ethernet**. A 1080p50 NDI/OMT output is about
   130–170 Mbit/s.
 - Docker: see [Docker](#docker). Same CPU figures; budget 1 GB RAM.
-- Web viewers add a little CPU on the server (see [Web multiviewer](#web-multiviewer)).
+- Web viewers add a little CPU on the server: the picture is JPEG-encoded once per quality
+  profile and shared by all viewers. Measured with 10 simultaneous viewers (HD, SD and mobile
+  mixed, status polling, 4 listening to a channel): every viewer got its full frame rate, the
+  program used about 0.45 core and 165 MB. Bandwidth per viewer: HD about 13–18 Mbit/s, SD
+  about 5–7, mobile about 3; *Auto* picks by screen size.
 - Hardware decoding (`"hwaccel"`) mostly helps weak CPUs. On a modern CPU the scaling step
   costs as much as the decoding.
 
-### Old Mac mini (2014) as the TV box
+### A TV as the display
 
-A 2014 Mac mini (dual-core Haswell i5/i7, Intel HD 5000/Iris 5100) running Debian with a
-light desktop (Xfce) works as a "plug into the TV and forget it" box. These sizing numbers are
-estimates; I haven't measured on that hardware.
-
-1. Install Debian 12/13 with Xfce, plug in Ethernet (the Wi-Fi needs non-free Broadcom
-   drivers, and you want cable anyway), and enable auto-login for the user.
-2. `./install.sh --autostart --no-service` (add `--omt` or `--ndi` if it should also send the
-   multiview to the network).
-   It boots straight into the fullscreen multiview. The config is
-   `~/.config/rtmp-multiview/config.json`.
-3. In that config set `"hwaccel": "vaapi"` so the Intel GPU decodes the H.264, and
-   `"output": {"enabled": false}` if nothing else needs the NDI/OMT feed (saves ~0.6 core).
-4. Expected: idle and 1–2 live feeds at 50 fps are fine. For 4 live feeds at once on the
-   1.4 GHz base model, set `"fps": 25`.
-
-The window keeps the screensaver and screen blanking off while it's open (SDL default). If
-the TV still goes black, turn off display power management in the Xfce settings.
+Any small PC, Mac mini or stick computer with a browser works as a TV box: open
+`http://<server>:8080/` in fullscreen (F), e.g. Chromium in kiosk mode at login
+(`chromium --kiosk http://<server>:8080/`). The page reconnects by itself after network
+drops or a server restart, and keeps the screen awake while it's open. The multiview itself
+runs on the server, so the TV box needs no setup beyond the browser.
 
 ## 1. Create the LXC (Proxmox)
 
@@ -316,43 +334,36 @@ the client buffer length.
 
 - `0` shows each frame the moment it arrives (lowest latency, may stutter)
 - raise it (e.g. `2000`) on a bad link where the web UI shows "underruns"
-- per input: add `"buffer_ms": 500` to that input's entry in `inputs`
+- per channel: the **Buffer** slider under each channel in ⚙ settings (0–3000 ms, applied
+  at once: a larger buffer holds the picture for the difference, a smaller one skips ahead),
+  or `"buffer_ms": 500` in that input's entry in `inputs`
 
 The web UI shows each live feed's buffer fill (e.g. `buffer 1.0/1.0s`) and any underruns.
 Memory: 1 s of buffer is about 45 MB per live 1080p50 feed.
 
 ## 4. Ways to run it
 
-| where | how | what you get |
-|-------|-----|--------------|
-| Docker (company server) | `docker compose up -d` | web multiviewer (+ HTTPS with the Caddy profile) |
-| Headless Linux (LXC, server) | `./install.sh` (systemd service; add `--omt`/`--ndi` for network output) | web multiviewer (+ NDI/OMT if enabled) |
-| Linux with a desktop | `./install.sh --desktop` → "RTMP Multiview" in the app menu, or `rtmp-multiview-gui` | fullscreen window + web UI |
-| Windows | double-click `rtmp-multiview.exe` | window + web UI (+ NDI/OMT if enabled) |
+| where | how |
+|-------|-----|
+| Docker (company server) | `docker compose up -d` (+ `docker-compose.ingest.yml` for OMT/NDI outputs) |
+| Linux (LXC, VM, server) | `./install.sh` (systemd service; add `--omt`/`--ndi` for network outputs) |
+| Windows | double-click `rtmp-multiview.exe` (see [Windows version](#7-windows-version)) |
 
-The window uses **ffplay** (part of ffmpeg). Keys: `f` or a double-click toggles fullscreen,
-`q`/`Esc` quits, and closing the window stops the program. Command-line flags override the
-config:
+In every case you then open `http://<host>:8080/` in a browser. Command line:
 
 ```bash
-rtmp-multiview [config.json] --display        # force a window
-rtmp-multiview [config.json] --fullscreen     # fullscreen window
-rtmp-multiview [config.json] --headless       # never a window
-rtmp-multiview [config.json] --no-output      # no NDI/OMT, just window / web UI
+rtmp-multiview [config.json]                  # config path (default: next to the program / /config)
+rtmp-multiview [config.json] --no-output      # don't send the multiview as NDI/OMT
 ```
 
-`display.enabled` is `"auto"` by default: a window on Windows and on Linux desktops, none
-under systemd or without a desktop. Use `true`/`false` to force it.
-
-On a Linux desktop the config is `~/.config/rtmp-multiview/config.json` (created on first
-start). If the background service also runs on that machine, it already has port 8080, so the
-desktop app runs without its own web page. Use `./install.sh --desktop --no-service` if that
-machine should only run the window.
+Versions before 1.3 could also show the multiview in a local window (ffplay); that was
+removed. `--headless` and `--no-display` are still accepted and do nothing.
 
 ## 5. Network output (`output` in config.json)
 
-Off by default. Set `"enabled": true` to send the multiview as NDI or OMT as well. With it
-off, nothing is sent and the program only composes what the web viewers and the window need.
+Off by default. Set `"enabled": true` (or pick it in ⚙ settings) to send the multiview as NDI
+or OMT as well. With it off, nothing is sent and the program only composes what the web
+viewers need.
 
 `output.type` (when enabled):
 
@@ -373,7 +384,8 @@ connected.
 OMT (Open Media Transport) is open source (MIT) and vMix receives it natively. No prebuilt
 Linux library exists, so `./install.sh --omt` builds `libvmx` + `libomt` from
 github.com/openmediatransport with .NET 8 (installed to `/opt/dotnet`) and installs
-`avahi-daemon`, which announces the sources on the LAN (mDNS). On x86 this needs a CPU with
+`avahi-daemon`, which announces the sources on the LAN (mDNS). Without avahi the program
+announces them itself (see below). On x86 this needs a CPU with
 AVX2. Then set `"type": "omt"` and restart. `omt_quality` can be `default`, `low`,
 `medium` or `high`.
 
@@ -416,12 +428,14 @@ multiview. In Docker use `docker-compose.ingest.yml` (host network, 3 GB limit).
 `lib/x86_64-linux-gnu/libndi.so.6` into `./ndi` next to the compose files (Docker) or run
 `./install.sh --ndi` (LXC/VM). On Windows install NDI Tools or the NDI Runtime.
 
-**OMT discovery (Linux/Docker):** OMT announces its sources on the LAN through an
-avahi-daemon. `docker-compose.ingest.yml` uses the host's one (install it on the host with
-`apt install avahi-daemon`); `install.sh --omt` installs it. Without a daemon OMT still works,
-but the sources don't show up in vMix's list by themselves: add them by the address shown
-under the channel in the settings (e.g. `omt://server:6400`). The log says which applies at
-start-up.
+**OMT discovery (Linux/Docker):** vMix only lists OMT sources it finds on the network (mDNS);
+there is nowhere to type an address. When an avahi-daemon is reachable, libomt announces the
+sources through it. When there is none (the Docker image, a plain server), the program
+announces them itself with a built-in mDNS responder, so no host setup is needed. Requirements:
+the container must be on the host network (`docker-compose.ingest.yml`), the receiver in the
+same subnet/VLAN, and UDP 5353 allowed. The settings show under each output whether it is
+visible on the network. CI checks this by browsing for the source like vMix does and
+receiving from the address it finds.
 
 **OMT outside Docker:** `./install.sh --omt` builds it (see [OMT](#omt)); on Windows put
 `libomt.dll` and `libvmx.dll` next to the exe.
@@ -433,30 +447,61 @@ start-up.
 - **Raspberry Pi:** an NDI player (e.g. Dicaffeine). A Pi 4 struggles to decode full NDI
   1080p50. If it stutters, set `"fps": 25` in the config, which halves the load on the viewer.
 - Bandwidth: 1080p50 NDI uses roughly 130–170 Mbit/s, which is fine on gigabit.
-- If the source doesn't show up, check that `avahi-daemon` is running in the container and
-  that the viewer is on the same subnet/VLAN. On networks where mDNS is blocked, use an NDI
-  Discovery Server.
-
-- **Alternative:** the TV machine can run the multiview itself in fullscreen (section 4), with
-  no NDI/OMT receiver needed.
+- If a source doesn't show up: the container must use the host network
+  (`docker-compose.ingest.yml`), the viewer must be in the same subnet/VLAN, and mDNS
+  (UDP 5353) must not be blocked. On networks where mDNS is blocked, use an NDI Discovery
+  Server for NDI.
+- **Simplest:** any screen with a browser shows the multiview directly (see
+  [A TV as the display](#a-tv-as-the-display)); no NDI/OMT receiver needed.
 
 ## 7. Windows version
 
 `rtmp-multiview.exe` is the same program as a single Windows file (build it with
-`build_windows.ps1`, which needs Python on PATH). When you start it, it opens the multiview in a
-window. The console window next to it shows the log, and closing either one stops the program.
+`build_windows.ps1`, which needs Python on PATH). It's a console program: it runs the server,
+and you use it in the browser.
 
-1. Put `rtmp-multiview.exe` in a folder with `ffmpeg.exe` and `ffplay.exe` (e.g. from the
-   gyan.dev "essentials" build), or have both on PATH.
-2. For the default OMT output, put `libomt.dll` + `libvmx.dll` (from the
-   openmediatransport/libomtnet releases) next to the exe. For NDI instead, install **NDI
-   Tools** or the **NDI 6 Runtime** and set `"type": "ndi"`; the exe finds the runtime through
-   `NDI_RUNTIME_DIR_V6`. Without either, the window and web UI still work, and the web UI shows
-   the output as not running.
-3. Double-click the exe. On first start it creates `config.json` next to itself and serves
-   the web UI on `http://localhost:8080/`. Allow it through the Windows firewall when asked,
-   so other machines can open the web page (and see the NDI/OMT source if you enable it).
-4. Closing the console window stops it.
+1. Put `rtmp-multiview.exe` in a folder with `ffmpeg.exe` (e.g. from the gyan.dev
+   "essentials" build), or have ffmpeg on PATH.
+2. For OMT outputs, put `libomt.dll` + `libvmx.dll` (from the openmediatransport/libomtnet
+   releases) next to the exe. For NDI install **NDI Tools** or the **NDI 6 Runtime**; the exe
+   finds it through `NDI_RUNTIME_DIR_V6`. Without them the web UI still works and shows the
+   outputs as not available.
+3. Double-click the exe. On first start it creates `config.json` next to itself; open
+   `http://localhost:8080/` in a browser. Allow it through the Windows firewall when asked, so
+   other machines can open the web page and see the NDI/OMT sources.
+4. Closing the console window (or Ctrl+C) stops it and every ffmpeg it started.
+
+## Monitoring, logs and alerts
+
+**Log files.** Besides the console / `docker logs` / journald, the program writes
+`logs/multiview.log` next to the config file (Docker: `./config/logs/`), rotated at 5 MB with
+5 old files kept (`log_dir`, `log_max_mb`, `log_keep`; `"log_dir": "-"` turns files off).
+
+**Event history.** ⚙ settings → *Events* lists what happened: start/stop, channels losing
+signal and coming back (with the reason and how long), output failures, a stalled picture,
+and a start after the previous run ended unexpectedly (crash, power loss, killed). It's kept in
+`logs/events.jsonl`, so it survives restarts.
+
+**Uptime monitoring** (Uptime Kuma, Zabbix, Nagios, a load balancer ...): HTTP check of
+
+| URL | 200 when | 503 when |
+|-----|----------|----------|
+| `/health` | the program runs | the picture is stalled or the multiview output fails |
+| `/health?feeds=1` | ... and every channel with a URL is LIVE | any configured channel has no signal |
+| `/health?ch=2` | ... and channel 2 is LIVE (or has no URL) | channel 2 has no signal |
+
+The JSON body lists each channel's state and for how long, without names or URLs. It needs
+no login (`web.health_public`, default on). `/healthz` is the plain liveness check used by
+Docker's healthcheck. In Uptime Kuma add an *HTTP(s)* monitor with the URL and an interval of
+30–60 s; for game days use `?feeds=1` or one monitor per channel.
+
+**Alerts to a chat.** Put a webhook URL in ⚙ settings → *Alerts* (or `MV_ALERT_WEBHOOK`) and
+press **Test**. Slack (incoming webhook), Discord (channel webhook) and Microsoft Teams (the
+*Post to a channel when a webhook request is received* workflow) are recognised by their URL.
+Anything else gets `{"text": ..., "content": ...}`. You get a message when a channel has had
+no signal for the set time (default 30 s), when it's back, when an output fails, when the
+picture stalls, and when the program starts (so a crash + restart is noticed). At most 20 per
+minute. Short drops that recover within the alert time only show up in the event history.
 
 ## Tuning
 

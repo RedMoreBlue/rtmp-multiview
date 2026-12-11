@@ -89,11 +89,13 @@ DEFAULT_CONFIG = {
         "trusted_proxies": [],         # reverse proxy IPs/hostnames whose X-Forwarded-* to trust
         "tls_cert": "", "tls_key": "", # serve HTTPS directly (else use a reverse proxy)
         "max_viewers": 20,             # simultaneous live streams
+        # /health (for Uptime Kuma etc.) without login. It shows only channel numbers and states.
+        "health_public": True,
         # true = anyone who can open the page sees the live multiview without logging in; the
         # settings (stream keys) and Retry still need the password. Env MV_PUBLIC_VIEW=1.
         "public_view": False,
         # live stream profiles: [width, height, fps, jpeg quality 2 (best) .. 31]
-        "stream_profiles": {"hd": [1920, 1080, 25, 5], "sd": [1280, 720, 15, 6],
+        "stream_profiles": {"hd": [1920, 1080, 25, 7], "sd": [1280, 720, 15, 6],
                             "mobile": [960, 540, 10, 7]},
     },
     "ffmpeg": "ffmpeg",
@@ -133,6 +135,14 @@ DEFAULT_CONFIG = {
     # Ingest: an input entry may have "out": {"type": "ndi"|"omt"|"off", "name": "...",
     # "format": "source"|"1080p50"|"1080i50"|"1280x720p25"..., "buffer_ms": 300} to send that
     # channel on as its own NDI/OMT source with all its audio (see README "Ingest outputs").
+    # Log files: <log_dir>/multiview.log (rotated) and events.jsonl (event history shown in
+    # the web UI). "" = a "logs" folder next to the config file, "-" = no files.
+    "log_dir": "",
+    "log_max_mb": 5,
+    "log_keep": 5,
+    # Alerts to a chat webhook (Slack, Discord, Teams workflow, ...): a channel without signal
+    # for after_s seconds, its recovery, output failures, a stalled picture, (re)starts.
+    "alerts": {"webhook_url": "", "after_s": 30, "on_recovery": True, "on_start": True},
     "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "inputs": [
         {"name": "Channel 1", "url": ""},
@@ -141,6 +151,8 @@ DEFAULT_CONFIG = {
         {"name": "Channel 4", "url": ""},
     ],
 }
+
+VERSION = "1.3.0"
 
 ALLOWED_SCHEMES = ("rtmp://", "rtmps://", "rtmpt://", "rtmpe://", "srt://", "http://",
                    "https://", "rtsp://", "rtsps://", "udp://", "rtp://", "tcp://")
@@ -330,6 +342,7 @@ class Input:
         self._arr = deque(maxlen=400) # arrival times, for the real frame rate
         self._pb_t = None            # arrival time of the first frame while (re)buffering
         self.delay_s = 0.0           # current buffer depth in seconds
+        self._last_b = None          # buffer setting last applied by playout()
         self.underruns = 0
         self._lv = deque(maxlen=600) # (time, channel, dBFS) for delayed audio meters
         self.last_frame_t = 0.0
@@ -421,7 +434,7 @@ class Input:
     def buffer_s(self):
         v = self.cfg_in.get("buffer_ms", self.app.cfg.get("input_buffer_ms", 1000))
         try:
-            return max(0.0, min(10.0, float(v or 0) / 1000.0))
+            return max(0.0, min(MAX_BUFFER_MS / 1000.0, float(v or 0) / 1000.0))
         except (TypeError, ValueError):
             return 1.0
 
@@ -472,6 +485,9 @@ class Input:
         buffer near its target depth (absorbs clock drift without visible jumps). If the
         buffer runs dry the last picture is held until it has refilled."""
         b = self.buffer_s()
+        if b != self._last_b:                      # buffer changed in the settings: apply now
+            self._apply_buffer_change(self._last_b, b)
+            self._last_b = b
         if b <= 0:
             self.delay_s = 0.0
             return self.frame
@@ -510,6 +526,29 @@ class Input:
             self.frame = q.popleft()
         self.delay_s = len(q) / fps
         return self.frame
+
+    def _apply_buffer_change(self, old, new):
+        """Larger: hold the picture for the difference while the buffer fills (one short
+        freeze). Smaller: skip ahead to the new depth at once. Off: show frames as they come."""
+        if old is None:
+            return
+        log.info("[%d] buffer %d -> %d ms", self.idx + 1, int(old * 1000), int(new * 1000))
+        if new <= 0:
+            if self.q:
+                self.frame = self.q[-1]
+            self.q.clear()
+            return
+        fps = self.play_fps()
+        target = max(1, int(round(new * fps)))
+        if new > old:
+            self._prebuffering = True
+            # count the time the frames already queued have been waiting as buffer time
+            now = time.monotonic()
+            self._pb_t = now - len(self.q) / fps if self.q else None
+        else:
+            while len(self.q) > target:
+                self.frame = self.q.popleft()
+            self._depth = float(len(self.q))
 
     def levels(self):
         """Peak dBFS per channel matching the picture currently shown; -inf when silent/stale."""
@@ -1639,6 +1678,11 @@ def chan_vf(preset):
     return vf + ",format=uyvy422"
 
 
+# largest buffer the settings allow (multiview and ingest output). Memory: a second of buffer
+# holds ~50 MB per multiview tile and ~200 MB per 1080p50 ingest output.
+MAX_BUFFER_MS = 3000
+
+
 def normalize_out(o, idx):
     """Validate one channel's output settings -> {type, name, format, buffer_ms}."""
     o = o if isinstance(o, dict) else {}
@@ -1652,7 +1696,7 @@ def normalize_out(o, idx):
         raise ValueError(f"Channel {idx + 1}: {e}")
     name = " ".join(str(o.get("name") or "").split())[:60]
     try:
-        buf = max(0, min(5000, int(o.get("buffer_ms", 300))))
+        buf = max(0, min(MAX_BUFFER_MS, int(o.get("buffer_ms", 300))))
     except (TypeError, ValueError):
         buf = 300
     return {"type": t, "name": name, "format": fmt, "buffer_ms": buf}
@@ -2494,6 +2538,315 @@ class Clock:
 # ----------------------------------------------------------------------------
 # Compositor
 # ----------------------------------------------------------------------------
+# Monitoring: log files, event history, webhook alerts, health
+# ----------------------------------------------------------------------------
+
+def setup_file_logging(log_dir, max_mb=5, keep=5):
+    """Also write the log to <log_dir>/multiview.log, rotated at max_mb (keeps `keep` old files)."""
+    import logging.handlers
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(os.path.join(log_dir, "multiview.log"),
+                                                 maxBytes=int(max_mb * 1024 * 1024),
+                                                 backupCount=int(keep), encoding="utf-8")
+    except (OSError, ValueError) as e:
+        log.warning("no log file in %s: %s", log_dir, e)
+        return False
+    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.getLogger().addHandler(h)
+    return True
+
+
+class EventLog:
+    """What happened when: channels lost / back, outputs failing, restarts. Kept in memory for
+    the web UI and appended to <log_dir>/events.jsonl so it survives a restart."""
+    KEEP = 300
+
+    def __init__(self, log_dir):
+        self.lock = threading.Lock()
+        self.items = deque(maxlen=self.KEEP)
+        self.path = os.path.join(log_dir, "events.jsonl") if log_dir else ""
+        self.seq = 0
+        self.last_previous = None             # last event of the previous run
+        if self.path:
+            self._load()
+
+    def _load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            return
+        for line in lines[-self.KEEP:]:
+            try:
+                e = json.loads(line)
+                if isinstance(e, dict) and "t" in e and "text" in e:
+                    self.items.append(e)
+            except ValueError:
+                pass
+        if self.items:
+            self.last_previous = self.items[-1]
+            self.seq = max(int(e.get("id", 0)) for e in self.items)
+        if len(lines) > 3 * self.KEEP:            # keep the file small
+            try:
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(lines[-self.KEEP:])
+                os.replace(tmp, self.path)
+            except OSError:
+                pass
+
+    def add(self, level, text, ch=None, kind=""):
+        with self.lock:
+            self.seq += 1
+            e = {"id": self.seq, "t": round(time.time(), 1), "level": level, "text": text}
+            if ch:
+                e["ch"] = ch
+            if kind:
+                e["kind"] = kind
+            self.items.append(e)
+            if self.path:
+                try:
+                    with open(self.path, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(e) + "\n")
+                except OSError:
+                    pass
+        log.log(logging.ERROR if level == "error" else logging.WARNING if level == "warn"
+                else logging.INFO, "event: %s", text)
+        return e
+
+    def recent(self, n=100, after=0):
+        with self.lock:
+            return [e for e in list(self.items)[-n:] if e["id"] > after]
+
+
+class Alerter:
+    """Sends alerts to a chat webhook (Slack, Discord, Microsoft Teams workflow, or anything
+    that takes JSON) from its own thread, so a slow or dead webhook never blocks anything."""
+    MAX_PER_MIN = 20
+
+    def __init__(self, app):
+        self.app = app
+        self.q = deque(maxlen=50)
+        self.cv = threading.Condition()
+        self.sent_times = deque()
+        self.last_error = ""
+        self.last_ok = 0.0
+        threading.Thread(target=self._run, name="alerts", daemon=True).start()
+
+    @property
+    def url(self):
+        return str((self.app.cfg.get("alerts") or {}).get("webhook_url") or "").strip()
+
+    def send(self, text):
+        if not self.url:
+            return
+        with self.cv:
+            self.q.append(text)
+            self.cv.notify()
+
+    @staticmethod
+    def payload(url, text):
+        host = (url.split("/")[2] if url.count("/") >= 2 else "").lower()
+        if "discord" in host:
+            return {"content": text[:1900]}
+        if host.endswith(("webhook.office.com", "logic.azure.com", "powerplatform.com",
+                          "powerautomate.com")):
+            # Teams "Post to a channel when a webhook request is received" workflow
+            return {"type": "message", "text": text, "attachments": [{
+                "contentType": "application/vnd.microsoft.card.adaptive", "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard", "version": "1.4",
+                    "body": [{"type": "TextBlock", "text": text, "wrap": True}]}}]}
+        # Slack, Mattermost, Rocket.Chat, Google Chat, ntfy-style relays, own scripts
+        return {"text": text, "content": text}
+
+    def post(self, text, url=None):
+        """Send one message now. -> "" or the error."""
+        import urllib.request
+        import urllib.error
+        url = url or self.url
+        if not url.lower().startswith(("https://", "http://")):
+            return "the webhook URL must start with https://"
+        data = json.dumps(self.payload(url, text)).encode()
+        req = urllib.request.Request(url, data=data, method="POST", headers={
+            "Content-Type": "application/json", "User-Agent": "rtmp-multiview"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                r.read(1000)
+            self.last_ok, self.last_error = time.time(), ""
+            return ""
+        except urllib.error.HTTPError as e:
+            err = f"HTTP {e.code} {e.reason}"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            err = str(getattr(e, "reason", "") or e)
+        self.last_error = err
+        return err
+
+    def _run(self):
+        while True:
+            with self.cv:
+                while not self.q:
+                    self.cv.wait()
+                text = self.q.popleft()
+            now = time.monotonic()
+            while self.sent_times and now - self.sent_times[0] > 60:
+                self.sent_times.popleft()
+            if len(self.sent_times) >= self.MAX_PER_MIN:
+                log.warning("alert not sent (more than %d per minute): %s", self.MAX_PER_MIN, text)
+                continue
+            self.sent_times.append(now)
+            name = self.app.cfg["output"].get("name") or "RTMP Multiview"
+            msg = f"[{name}] {text}"
+            for attempt in range(3):
+                err = self.post(msg)
+                if not err:
+                    break
+                log.warning("alert webhook failed (%s)%s", err, ", retrying" if attempt < 2 else "")
+                time.sleep(5 * (attempt + 1))
+
+
+class Watchdog:
+    """Watches the channels, outputs and the compositor once a second and turns changes into
+    events (web UI history + events.jsonl) and, when a webhook is set, alerts:
+    a channel without signal for `alerts.after_s` seconds, its recovery, a stalled
+    compositor, a failing output, and a program (re)start, incl. after a crash."""
+
+    def __init__(self, app):
+        self.app = app
+        self.events = app.events
+        self.alerter = Alerter(app)
+        self.ch = [{"up": None, "since": time.monotonic(), "alerted": False, "err": ""}
+                   for _ in app.inputs]
+        self.stall = {"since": 0.0, "alerted": False}
+        self.outs = {}
+
+    def cfg(self):
+        a = self.app.cfg.get("alerts") or {}
+        try:
+            after = max(5.0, float(a.get("after_s", 30)))
+        except (TypeError, ValueError):
+            after = 30.0
+        return after, a
+
+    def start(self):
+        prev = self.events.last_previous
+        if prev is not None and prev.get("kind") != "stop":
+            e = self.events.add("error", "The previous run ended unexpectedly (crash, power loss or "
+                                "killed) - see multiview.log", kind="crash")
+            self.alert(e["text"])
+        self.events.add("info", f"Started (version {VERSION})", kind="start")
+        if (self.app.cfg.get("alerts") or {}).get("on_start", True):
+            self.alert(f"Started (version {VERSION}) on {socket.gethostname()}")
+        threading.Thread(target=self._run, name="watchdog", daemon=True).start()
+
+    def stopped(self):
+        self.events.add("info", "Stopped", kind="stop")
+
+    def alert(self, text):
+        self.alerter.send(text)
+
+    def _run(self):
+        while not self.app.stopping.wait(1.0):
+            try:
+                self.check()
+            except Exception:
+                log.exception("watchdog check failed")
+
+    @staticmethod
+    def _label(inp):
+        return f'CH{inp.idx + 1} "{inp.name}"'
+
+    def check(self):
+        now = time.monotonic()
+        after, acfg = self.cfg()
+        recovery = acfg.get("on_recovery", True)
+        for inp, st in zip(self.app.inputs, self.ch):
+            if not inp.url:
+                st.update(up=None, since=now, alerted=False)
+                continue
+            up = inp.state == STATE_LIVE
+            if st["up"] is None:                     # just started or URL just set
+                st.update(up=up, since=now, alerted=False)
+                if up:
+                    self.events.add("info", f"{self._label(inp)} live", inp.idx + 1, "live")
+                continue
+            if up != st["up"]:
+                dur = fmt_dur(now - st["since"])
+                if up:
+                    self.events.add("info", f"{self._label(inp)} live again (no signal for {dur})",
+                                    inp.idx + 1, "live")
+                    if st["alerted"] and recovery:
+                        self.alert(f"✅ {self._label(inp)} is live again (was down {dur})")
+                else:
+                    why = inp.last_error or "no signal"
+                    self.events.add("warn", f"{self._label(inp)} lost signal: {why}", inp.idx + 1, "down")
+                st.update(up=up, since=now, alerted=False)
+            elif not up and not st["alerted"] and now - st["since"] >= after:
+                st["alerted"] = True
+                why = inp.last_error or "no signal"
+                self.alert(f"⚠️ {self._label(inp)} has no signal for {fmt_dur(now - st['since'])}: {why}")
+            # ingest output errors
+            err = inp.chan.error if inp.chan.enabled else ""
+            if err != st["err"]:
+                if err:
+                    self.events.add("error", f"{self._label(inp)} {inp.chan.type.upper()} output: {err}",
+                                    inp.idx + 1, "output")
+                    self.alert(f"⚠️ {self._label(inp)} {inp.chan.type.upper()} output failed: {err}")
+                elif st["err"]:
+                    self.events.add("info", f"{self._label(inp)} output working again", inp.idx + 1, "output")
+                st["err"] = err
+        # compositor: a stalled render loop means a frozen picture everywhere
+        age = now - self.app.last_tick
+        if age > 10:
+            if not self.stall["alerted"]:
+                self.stall["alerted"] = True
+                self.events.add("error", f"Multiview picture stalled ({age:.0f} s without a new frame)",
+                                kind="stall")
+                self.alert(f"❌ Multiview picture stalled ({age:.0f} s without a new frame)")
+        elif self.stall["alerted"]:
+            self.stall["alerted"] = False
+            self.events.add("info", "Multiview picture running again", kind="stall")
+            if recovery:
+                self.alert("✅ Multiview picture running again")
+        # program output
+        o = self.app.output
+        perr = o.error if (o.sink is not None and not o.ok) else ""
+        if perr != self.outs.get("program", ""):
+            if perr:
+                self.events.add("error", f"Multiview {o.type.upper()} output: {perr}", kind="output")
+                self.alert(f"⚠️ Multiview {o.type.upper()} output failed: {perr}")
+            else:
+                self.events.add("info", "Multiview output working again", kind="output")
+            self.outs["program"] = perr
+
+    def health(self, ch=None, feeds=False):
+        """-> (http status, body) for /health (Uptime Kuma etc.)."""
+        now = time.monotonic()
+        stalled = now - self.app.last_tick > 10
+        chans = []
+        for inp, st in zip(self.app.inputs, self.ch):
+            chans.append({"ch": inp.idx + 1, "configured": bool(inp.url), "state": inp.state,
+                          "for_s": int(now - st["since"]) if inp.url else 0})
+        problems = ["compositor stalled"] if stalled else []
+        o = self.app.output
+        if o.sink is not None and not o.ok:
+            problems.append("multiview output failing")
+        if ch is not None:
+            if not 1 <= ch <= len(chans):
+                return 404, {"status": "error", "problems": ["no such channel"]}
+            c = chans[ch - 1]
+            if c["configured"] and c["state"] != STATE_LIVE:
+                problems.append(f"CH{ch} {c['state']}")
+        elif feeds:
+            problems += [f"CH{c['ch']} {c['state']}" for c in chans
+                         if c["configured"] and c["state"] != STATE_LIVE]
+        body = {"status": "ok" if not problems else "problem", "problems": problems,
+                "version": VERSION, "uptime_s": int(now - self.app.started), "channels": chans}
+        return (200 if not problems else 503), body
+
+
+# ----------------------------------------------------------------------------
 
 STATE_STYLE = {
     STATE_LIVE: ("LIVE", (31, 157, 85)),
@@ -2733,6 +3086,18 @@ class App:
         self.inputs = [Input(i, c, self) for i, c in enumerate((self.cfg["inputs"] + [{}] * 4)[:4])]
         self.clock = Clock(self.cfg)
         self.stopping = threading.Event()
+        self.started = self.last_tick = time.monotonic()
+        ld = str(self.cfg.get("log_dir") or "").strip()
+        if ld != "-":
+            ld = ld or os.path.join(os.path.dirname(os.path.abspath(config_path)), "logs")
+            if not setup_file_logging(ld, float(self.cfg.get("log_max_mb") or 5),
+                                      int(self.cfg.get("log_keep") or 5)):
+                ld = ""
+        self.log_dir = "" if ld == "-" else ld
+        if self.log_dir:
+            log.info("log files in %s", self.log_dir)
+        self.events = EventLog(self.log_dir)
+        self.watchdog = Watchdog(self)
         kind = (o.get("type") or "ndi").lower() if o.get("enabled", True) else "off"
         self.output = Output(make_sink(o), kind)
         self.mode = ""
@@ -2783,6 +3148,8 @@ class App:
                 cfg["ffmpeg"] = local
         while len(cfg["inputs"]) < 4:
             cfg["inputs"].append({"name": f"Channel {len(cfg['inputs']) + 1}", "url": ""})
+        if os.environ.get("MV_ALERT_WEBHOOK"):
+            cfg["alerts"]["webhook_url"] = os.environ["MV_ALERT_WEBHOOK"].strip()
         return cfg
 
     def save_inputs(self, items, caption=None):
@@ -2807,6 +3174,20 @@ class App:
         if not isinstance(items, list) or not all(isinstance(x, dict) for x in items):
             raise ValueError("expected a list of {name, url}")
         caption, tz, prog = body.get("caption"), body.get("timezone"), body.get("output")
+        alerts = body.get("alerts")
+        if alerts is not None:
+            if not isinstance(alerts, dict):
+                raise ValueError("bad alert settings")
+            hook = str(alerts.get("webhook_url") or "").strip()[:500]
+            if hook and not hook.lower().startswith(("https://", "http://")):
+                raise ValueError("Alert webhook URL must start with https://")
+            try:
+                after_s = max(5, min(3600, int(alerts.get("after_s", 30))))
+            except (TypeError, ValueError):
+                raise ValueError("Alert delay must be a number of seconds")
+            alerts = {**(self.cfg.get("alerts") or {}), "webhook_url": hook, "after_s": after_s,
+                      "on_recovery": bool(alerts.get("on_recovery", True)),
+                      "on_start": bool(alerts.get("on_start", True))}
         clean = []
         for i, item in enumerate(items[:4]):
             name = str(item.get("name", "")).strip()[:60]
@@ -2817,7 +3198,13 @@ class App:
             if changed and any(c in url for c in "\r\n\t "):
                 raise ValueError(f"Input {i + 1}: URL contains spaces")
             out = normalize_out(item["out"], i) if isinstance(item.get("out"), dict) else None
-            clean.append((name, url, out))
+            buf = None
+            if item.get("buffer_ms") is not None:
+                try:
+                    buf = max(0, min(MAX_BUFFER_MS, int(item["buffer_ms"])))
+                except (TypeError, ValueError):
+                    raise ValueError(f"Input {i + 1}: buffer must be a number of milliseconds")
+            clean.append((name, url, out, buf))
         if tz is not None:
             tz = str(tz).strip()[:64]
             load_timezone(tz)
@@ -2830,20 +3217,25 @@ class App:
             penabled = bool(prog.get("enabled"))
             pname = " ".join(str(prog.get("name") or "").split())[:60] or "RTMP Multiview"
         with self.cfg_lock:
-            for i, (name, url, out) in enumerate(clean):
+            for i, (name, url, out, buf) in enumerate(clean):
                 inp = self.inputs[i]
                 inp.update(name, url)
                 entry = {**self.cfg["inputs"][i], "name": name, "url": url}
+                if buf is not None:
+                    entry["buffer_ms"] = buf
                 if out is not None:
                     if inp.chan.configure(out):
                         inp.restart_attempt()
                     entry["out"] = out
                 self.cfg["inputs"][i] = entry
+                inp.cfg_in = entry
             if tz is not None:
                 self.clock.set_timezone(tz)
                 self.cfg["clock_timezone"] = tz
             if prog is not None:
                 self.set_program_output(penabled, pkind, pname)
+            if alerts is not None:
+                self.cfg["alerts"] = alerts
             # write back only what was in the file plus the inputs, keep the file mode 600
             on_disk = {}
             if os.path.exists(self.config_path):
@@ -2860,6 +3252,8 @@ class App:
                 od = on_disk.get("output") if isinstance(on_disk.get("output"), dict) else {}
                 od.update(enabled=penabled, type=pkind, name=pname)
                 on_disk["output"] = od
+            if alerts is not None:
+                on_disk["alerts"] = alerts
             tmp = self.config_path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -2958,6 +3352,7 @@ class App:
     def run(self):
         for inp in self.inputs:
             inp.start()
+        self.watchdog.start()
         t_next = time.monotonic()
         log.info("running %dx%d @ %g fps (idle %s fps), output=%s",
                  self.layout.W, self.layout.H, self.fps, self.cfg.get("idle_fps"), self.output.type)
@@ -2985,7 +3380,8 @@ class App:
                     p.submit(f, t0)
             for p in self.previews.values():
                 p.maintain(t0)
-            dt = (time.monotonic() - t0) * 1000
+            self.last_tick = time.monotonic()
+            dt = (self.last_tick - t0) * 1000
             self.stats["render_ms"] = self.stats["render_ms"] * 0.98 + dt * 0.02
             self.stats["frames"] += 1
             t_next += period
@@ -3002,6 +3398,7 @@ class App:
         self.output.stop()
         for p in self.previews.values():
             p.stop()
+        self.watchdog.stopped()
 
     def snapshot_jpeg(self, quality=75, max_age=0.2):
         """Preview JPEG, shared between all viewers and regenerated at most 5x per second."""
@@ -3021,13 +3418,20 @@ class App:
         o = self.cfg["output"]
         return {
             "inputs": [{"index": i.idx + 1, "name": i.name, "url": i.url, "state": i.state,
+                        "buffer_ms": int(round(i.buffer_s() * 1000)),
                         "out": i.chan.config()} for i in self.inputs],
+            "max_buffer_ms": MAX_BUFFER_MS,
             "caption": self.cfg.get("clock_caption") or "",
             "timezone": self.clock.tz_name,
             "open": auth.open, "separate_admin": bool(auth.admin_pw),
             "output": {"enabled": bool(o.get("enabled")), "type": (o.get("type") or "omt").lower(),
                        "name": o.get("name")},
             "formats": FORMAT_PRESETS,
+            "alerts": {k: (self.cfg.get("alerts") or {}).get(k) for k in
+                       ("webhook_url", "after_s", "on_recovery", "on_start")},
+            "alert_status": {"last_error": self.watchdog.alerter.last_error,
+                             "last_ok": self.watchdog.alerter.last_ok},
+            "log_dir": self.log_dir,
         }
 
     def status(self):
@@ -3482,6 +3886,12 @@ label{display:block;font-size:12px;color:var(--mut);margin:10px 0 4px}
 .urlrow .btn{flex:none;background:rgba(255,255,255,.07)}
 .urlrow .retry:disabled{opacity:.35;cursor:default}
 .outrow{display:flex;gap:6px;margin-bottom:6px}
+.events{max-height:260px;overflow:auto;font:12px/1.5 ui-monospace,Consolas,monospace}
+.events div{white-space:pre-wrap;border-bottom:1px solid var(--line);padding:2px 0}
+.events .warn{color:#f5b041}.events .error{color:#ff6b6b}
+#logdir{overflow-wrap:anywhere}
+.bufl b{color:var(--fg,#fff);font-weight:600}
+input[type=range].buf,input[type=range].obuf{width:100%;margin:2px 0 4px;accent-color:#3b82f6}
 .outrow .in{flex:1;min-width:0}
 select.in{font-family:inherit}
 .ostat{margin-top:2px;word-break:break-word}
@@ -3531,8 +3941,18 @@ select.in{font-family:inherit}
   <div class="card"><label for="pout">Whole multiview as a network source</label>
    <div class="outrow"><select id="pout" class="in"><option value="off">Off</option><option value="omt">OMT</option><option value="ndi">NDI</option></select>
    <input id="pname" class="in" maxlength="60" placeholder="RTMP Multiview"></div><div class="note ostat" id="pstat"></div></div>
+  <div class="card"><label>Uptime monitoring (Uptime Kuma etc.): HTTP check of</label>
+   <input id="healthurl" class="in" readonly spellcheck="false">
+   <div class="note">OK (200) while the program runs; add <b>?feeds=1</b> to also fail when a channel has no signal, or <b>?ch=1</b> for one channel.</div>
+   <label for="hook">Alerts to a chat webhook (Slack, Discord, Teams workflow)</label>
+   <div class="urlrow"><input id="hook" class="in" type="password" spellcheck="false" autocapitalize="off" placeholder="https://hooks.slack.com/services/... (empty = off)">
+   <button class="btn" id="hookshow" type="button">Show</button><button class="btn" id="hooktest" type="button">Test</button></div>
+   <label for="after">Alert when a channel has no signal for (seconds)</label>
+   <input id="after" class="in" type="number" min="5" max="3600" step="5">
+   <div class="note" id="hookmsg"></div></div>
   <div class="actions"><button class="btn primary" type="submit">Save &amp; apply</button><span id="msg" class="note"></span></div>
  </form>
+ <div class="card"><label>Events</label><div id="events" class="events note">-</div><div class="note" id="logdir"></div></div>
  <div class="card note" id="sysinfo"></div>
  <div id="openwarn" class="card note err" hidden>No password is set: anyone who can reach this page can watch and change the stream keys. Set web.password (or MV_PASSWORD) before exposing it.</div>
  <button class="btn" id="logout" type="button">Sign out</button>
@@ -3610,7 +4030,8 @@ function render(s){
   r.meta.textContent=m;
   if(i.out&&i.out.type!=='off')r.meta.textContent+=' · '+i.out.type.toUpperCase()+' out'+(i.out.receivers?' ('+i.out.receivers+')':'');
   const cc=cards[i.index];
-  if(cc){cc.state=i.state;cardState(i.index,i.state);const t=outText(i.out);cc.ostat.textContent=t;cc.ostat.classList.toggle('err',!!(i.out&&(i.out.error||i.out.network_warning)))}
+  if(cc){cc.state=i.state;cardState(i.index,i.state);const t=outText(i.out);cc.ostat.textContent=t;cc.ostat.classList.toggle('err',!!(i.out&&(i.out.error||i.out.network_warning)));
+   if(cc.bufnow)cc.bufnow.textContent=i.state==='live'?' · now '+i.buffered_ms+' ms':''}
   [0,1].forEach(c=>{const v=i.state==='live'&&i.has_audio?i.levels[c]:null;
    r.bars[c].style.width=(100-(v===null?0:Math.max(0,Math.min(100,(v+60)/60*100))))+'%';
    r.dbs[c].textContent=i.state!=='live'?'':(i.has_audio===false?'no audio':(v===null?'silent':v.toFixed(1)+' dB'))});
@@ -3786,7 +4207,7 @@ function outText(o){
  const parts=[t, o.live?(o.video+(o.audio_channels?' + '+o.audio_channels+' ch audio':' (no audio, silence)')):'sending slate (no live feed)'];
  if(o.receivers!=null)parts.push(o.receivers+' connection'+(o.receivers===1?'':'s'));
  if(o.network_warning)return t+': '+o.network_warning;
- if(o.discovery===false&&o.port)parts.push('not announced on the network ('+(o.mdns_error||'mDNS not available')+'), add it by address: omt://'+location.hostname+':'+o.port);
+ if(o.discovery===false&&o.port)parts.push('NOT visible on the network, vMix will not list it ('+(o.mdns_error||'mDNS not available')+')');
  return parts.join(' · ');
 }
 function cardState(k,st){const c=cards[k];if(!c)return;
@@ -3800,9 +4221,13 @@ async function loadConfig(){
  const r=await fetch('api/config',{cache:'no-store'});
  if(r.status===401){ if(sess.public){showLogin('Sign in to change the settings.');return} location.replace('login');return}
  if(r.status===403){showLogin('Enter the admin password to change channels.');return}
- const c=await r.json(); lastCfg=c; $('adminbox').hidden=true; $('cfg').hidden=false; $('openwarn').hidden=!c.open;
+ const c=await r.json(); lastCfg=c; const c_max=c.max_buffer_ms||3000; $('adminbox').hidden=true; $('cfg').hidden=false; $('openwarn').hidden=!c.open;
  $('caption').value=c.caption||''; $('tz').value=c.timezone||'';
  $('pout').value=c.output.enabled?c.output.type:'off'; $('pname').value=c.output.name||'';
+ $('healthurl').value=location.origin+location.pathname.replace(/[^/]*$/,'')+'health';
+ $('hook').value=c.alerts.webhook_url||''; $('after').value=c.alerts.after_s||30;
+ $('hookmsg').textContent=c.alert_status.last_error?'Last alert failed: '+c.alert_status.last_error:'';
+ $('logdir').textContent=c.log_dir?'Log files: '+c.log_dir:''; loadEvents(true);
  const box=$('chans'); box.textContent=''; for(const k in cards)delete cards[k];
  c.inputs.forEach((i,k)=>{
   const d=document.createElement('div'); d.className='card';
@@ -3811,10 +4236,15 @@ async function loadConfig(){
    '<label>Stream URL (rtmp://, srt://, https://...m3u8)</label>'+
    '<div class="urlrow"><input class="in url" type="password" spellcheck="false" autocapitalize="off" placeholder="rtmp://server/app/streamkey">'+
    '<button class="btn show" type="button">Show</button><button class="btn retry" type="button">Retry</button></div>'+
+   '<label class="bufl">Buffer <b class="bufv"></b><span class="note bufnow"></span></label>'+
+   '<input class="buf" type="range" min="0" step="50">'+
+   '<div class="note">More buffer rides out network hiccups but adds delay (also to the sound). 0 = no buffer.</div>'+
    '<label>Send this channel on to the network (ingest)</label>'+
    '<div class="outrow"><select class="in otype"><option value="off">Off</option><option value="omt">OMT</option><option value="ndi">NDI</option></select>'+
    '<select class="in ofmt" title="Picture format"></select></div>'+
-   '<input class="in oname" maxlength="60" spellcheck="false"><div class="note ostat"></div>';
+   '<input class="in oname" maxlength="60" spellcheck="false">'+
+   '<div class="obufw"><label class="bufl">Ingest output buffer <b class="obufv"></b></label>'+
+   '<input class="obuf" type="range" min="0" step="50"></div><div class="note ostat"></div>';
   d.querySelector('.ch span').textContent='Channel '+(k+1);
   const rmsg=document.createElement('span'); rmsg.className='rmsg note'; d.querySelector('.ch').appendChild(rmsg);
   const u=d.querySelector('.url'), show=d.querySelector('.show'), retry=d.querySelector('.retry');
@@ -3823,7 +4253,12 @@ async function loadConfig(){
   const ot=d.querySelector('.otype'), of=d.querySelector('.ofmt'), on=d.querySelector('.oname');
   (c_formats(i.out.format)).forEach(f=>{const o=document.createElement('option');o.value=f;o.textContent=fmtName(f);of.appendChild(o)});
   ot.value=i.out.type; of.value=i.out.format; on.value=i.out.name; on.placeholder='Source name: Multiview CH'+(k+1);
-  const sync=()=>{const off=ot.value==='off';of.hidden=off;on.hidden=off;c.ostat.hidden=off};
+  const bs=d.querySelector('.buf'), bv=d.querySelector('.bufv'), os=d.querySelector('.obuf'), ov=d.querySelector('.obufv'), ow=d.querySelector('.obufw');
+  bs.max=os.max=String(c_max); bs.value=String(i.buffer_ms); os.value=String(i.out.buffer_ms);
+  const bshow=()=>{bv.textContent=bs.value+' ms';ov.textContent=os.value+' ms'};
+  bs.oninput=os.oninput=bshow; bshow();
+  c.bufnow=d.querySelector('.bufnow');
+  const sync=()=>{const off=ot.value==='off';of.hidden=off;on.hidden=off;ow.hidden=off;c.ostat.hidden=off};
   ot.onchange=sync; sync();
   u.oninput=()=>{c.saved=u.value.trim()===i.url;cardState(k+1,c.state)};
   // don't let the buttons steal focus from the field (closes the keyboard and scrolls on iOS)
@@ -3842,6 +4277,26 @@ async function loadConfig(){
  });
  function c_formats(cur){return cur&&c.formats.indexOf(cur)<0?c.formats.concat([cur]):c.formats}
 }
+let evLast=0, evTimer=0;
+async function loadEvents(reset){
+ clearTimeout(evTimer);
+ if(reset){evLast=0;$('events').textContent=''}
+ const r=await fetch('api/events?after='+evLast,{cache:'no-store'}).catch(()=>null);
+ if(r&&r.ok){const j=await r.json(); const box=$('events');
+  j.events.forEach(e=>{evLast=Math.max(evLast,e.id); const d=document.createElement('div'); d.className=e.level;
+   const t=new Date(e.t*1000); d.textContent=t.toLocaleDateString([], {day:'2-digit',month:'2-digit'})+' '+t.toLocaleTimeString([], {hour12:false})+'  '+e.text;
+   box.insertBefore(d,box.firstChild)});
+  if(!box.firstChild)box.textContent='No events yet'}
+ if(body.classList.contains('open')||document.querySelector('#drawer.open'))evTimer=setTimeout(()=>loadEvents(false),5000);
+}
+$('hookshow').addEventListener('mousedown',e=>e.preventDefault());
+$('hookshow').onclick=()=>{const h=$('hook');h.type=h.type==='password'?'text':'password';$('hookshow').textContent=h.type==='password'?'Show':'Hide'};
+$('hooktest').onclick=async()=>{
+ $('hookmsg').textContent='Sending...';
+ const r=await fetch('api/alert-test',{method:'POST',headers:H,body:JSON.stringify({webhook_url:$('hook').value})}).catch(()=>null);
+ const j=r?await r.json().catch(()=>({})):{};
+ $('hookmsg').textContent=r&&r.ok?'Test message sent - check the chat':'Failed: '+(j.error||(r?r.status:'offline'));
+};
 $('alogin').onclick=async()=>{
  $('aerr').textContent='';
  const r=await fetch('api/login',{method:'POST',headers:H,body:JSON.stringify({password:$('apw').value})});
@@ -3852,10 +4307,12 @@ $('apw').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('alogin').click(
 $('cfg').onsubmit=async e=>{
  e.preventDefault();
  const inputs=[...$('chans').children].map(d=>({name:d.querySelector('.nm').value,url:d.querySelector('.url').value,
-  out:{type:d.querySelector('.otype').value,format:d.querySelector('.ofmt').value,name:d.querySelector('.oname').value}}));
+  buffer_ms:+d.querySelector('.buf').value,
+  out:{type:d.querySelector('.otype').value,format:d.querySelector('.ofmt').value,name:d.querySelector('.oname').value,buffer_ms:+d.querySelector('.obuf').value}}));
  const pv=$('pout').value;
  const output={enabled:pv!=='off',type:pv!=='off'?pv:((lastCfg&&lastCfg.output.type)||'omt'),name:$('pname').value};
- const r=await fetch('api/config',{method:'POST',headers:H,body:JSON.stringify({inputs,caption:$('caption').value,timezone:$('tz').value,output})});
+ const alerts={webhook_url:$('hook').value,after_s:+$('after').value||30};
+ const r=await fetch('api/config',{method:'POST',headers:H,body:JSON.stringify({inputs,caption:$('caption').value,timezone:$('tz').value,output,alerts})});
  const j=await r.json().catch(()=>({}));
  if(r.status===403){loadConfig();return}
  $('msg').textContent=r.ok?'Saved':('Error: '+(j.error||r.status));
@@ -3881,6 +4338,7 @@ MANIFEST = json.dumps({"name": "RTMP Multiview", "short_name": "Multiview", "sta
 def make_handler(app, auth, proxies, tls):
     wcfg = app.cfg["web"]
     max_viewers = int(wcfg.get("max_viewers") or 20)
+    health_public = bool(wcfg.get("health_public", True))
     max_listeners = int(app.cfg.get("max_listeners") or 20)
 
     class H(BaseHTTPRequestHandler):
@@ -3989,8 +4447,17 @@ def make_handler(app, auth, proxies, tls):
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
-            if path == "/healthz":
-                return self._send(200, b"ok", "text/plain")
+            if path == "/healthz":                 # liveness for Docker: the render loop runs
+                stalled = time.monotonic() - app.last_tick > 10
+                return self._send(503 if stalled else 200, b"stalled" if stalled else b"ok", "text/plain")
+            if path == "/health" and (health_public or self._session()):
+                q = self._query()
+                try:
+                    ch = int(q["ch"]) if q.get("ch") else None
+                except ValueError:
+                    ch = 0
+                code, body = app.watchdog.health(ch, q.get("feeds") in ("1", "true", "yes"))
+                return self._json(code, body)
             if path == "/manifest.webmanifest":
                 return self._send(200, MANIFEST, "application/manifest+json")
             if path in ("/favicon.ico", "/robots.txt"):
@@ -4019,6 +4486,12 @@ def make_handler(app, auth, proxies, tls):
                 if not auth.is_admin(s, touch=True):
                     return self._json(403, {"error": "admin password required"})
                 return self._json(200, app.config_view(auth))
+            if path == "/api/events" and s:
+                try:
+                    after = int(self._query().get("after") or 0)
+                except ValueError:
+                    after = 0
+                return self._json(200, {"events": app.events.recent(100, after)})
             self._send(404, b"not found", "text/plain")
 
         def do_POST(self):
@@ -4052,6 +4525,17 @@ def make_handler(app, auth, proxies, tls):
                     if ok:
                         log.info("web: retry channel %d from %s", idx, self.client_ip())
                     return self._json(200, {"ok": ok})
+                if path == "/api/alert-test":
+                    if not auth.is_admin(s, touch=True):
+                        return self._json(403, {"error": "admin password required"})
+                    body = self._body()
+                    url = str((body or {}).get("webhook_url") or "").strip() or app.watchdog.alerter.url
+                    if not url:
+                        raise ValueError("enter a webhook URL first")
+                    name = app.cfg["output"].get("name") or "RTMP Multiview"
+                    err = app.watchdog.alerter.post(f"[{name}] Test alert from {socket.gethostname()} "
+                                                    "- alerts work.", url)
+                    return self._json(200 if not err else 502, {"ok": not err, "error": err})
                 if path in ("/api/config", "/api/inputs"):
                     if not auth.is_admin(s, touch=True):
                         return self._json(403, {"error": "admin password required"})
@@ -4062,6 +4546,10 @@ def make_handler(app, auth, proxies, tls):
                 self._send(404, b"not found", "text/plain")
             except (ValueError, json.JSONDecodeError) as e:
                 self._json(400, {"error": str(e)})
+
+        def _query(self):
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            return dict(p.split("=", 1) for p in qs.split("&") if "=" in p)
 
         def _stream(self):
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
