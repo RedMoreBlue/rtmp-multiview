@@ -12,8 +12,8 @@ tally, the incoming resolution, codec and the frame rate actually being
 received, audio peak meters for embedded channels 1-2 and, when a feed is down,
 the reason. A clock in the middle makes a frozen output obvious.
 
-A small web page (default port 8080) shows a live preview and lets you change
-the channel names / URLs without restarting anything.
+Everything is used from the browser (default http://<host>:8080/): the live multiview, the
+channel settings, listening to a channel. The program itself is a server without a window.
 
 Usage:  multiview.py [/path/to/config.json]
 """
@@ -78,10 +78,6 @@ DEFAULT_CONFIG = {
         "omt_ffmpeg": "/opt/ffmpeg-omt/bin/ffmpeg",
         "command": None,               # for type=custom: list, placeholders {width} {height} {fps} {name}
     },
-    # Local window showing the multiview (uses ffplay). "auto" = on for Windows and for Linux
-    # desktops (DISPLAY/WAYLAND_DISPLAY set), off when headless / under systemd.
-    "display": {"enabled": "auto", "fullscreen": False, "width": 1280, "height": 720,
-                "exit_on_close": True},
     "web": {
         "bind": "0.0.0.0", "port": 8080,
         # Login. Plain text or a hash from `multiview.py --hash-password`. Env MV_PASSWORD /
@@ -101,7 +97,6 @@ DEFAULT_CONFIG = {
                             "mobile": [960, 540, 10, 7]},
     },
     "ffmpeg": "ffmpeg",
-    "ffplay": "ffplay",
     "input_args": [],                  # extra ffmpeg args before -i for every input (e.g. hwaccel)
     "connect_timeout": 15.0,           # seconds to wait for the first frame
     "stall_timeout": 4.0,              # no frames for this long -> NO SIGNAL + reconnect
@@ -880,9 +875,8 @@ def omt_lib(ocfg):
             _LIBS["omt"] = lib
             _LIBS["omt_mdns"] = mdns = avahi_available()
             if mdns is False:
-                log.warning("OMT: no avahi-daemon reachable, so OMT sources are not announced on "
-                            "the network (mDNS). Receivers can still add them by address "
-                            "(omt://host:port), or see README \"Ingest outputs\" for discovery.")
+                log.info("OMT: no avahi-daemon reachable - the program announces its OMT sources "
+                         "on the network itself (built-in mDNS)")
             elif mdns:
                 log.info("OMT: sources are announced on the network via avahi (mDNS)")
         return lib
@@ -966,6 +960,300 @@ def omt_address(lib, inst):
         return buf.value.decode("utf-8", "replace") if n else ""
     except Exception:
         return ""
+
+
+def lan_interfaces():
+    """[(name, IPv4)] of this machine's network interfaces, without loopback and container /
+    VPN bridges. Linux only (falls back to the outgoing address elsewhere)."""
+    out = []
+    try:
+        import fcntl
+        for _, name in socket.if_nameindex():
+            if name == "lo" or name.startswith(("docker", "veth", "br-", "virbr", "cni", "flannel",
+                                                "cali", "tun", "tap", "wg", "zt", "tailscale")):
+                continue
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                r = fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", name[:15].encode()))  # SIOCGIFADDR
+                out.append((name, socket.inet_ntoa(r[20:24])))
+            except OSError:
+                pass
+            finally:
+                s.close()
+    except (ImportError, OSError, AttributeError):
+        pass
+    return out or [("", primary_ip())]
+
+
+_BRIDGE = []
+
+
+def docker_bridge_network():
+    """True when running in a Docker container on its own (bridge) network, where neither
+    mDNS discovery nor the OMT/NDI ports reach the LAN. (Host network: the container sees the
+    host's interfaces, incl. docker0.)"""
+    if not _BRIDGE:
+        r = False
+        if os.environ.get("MV_HOST_NETWORK") != "1" and os.path.exists("/.dockerenv"):
+            try:
+                names = {n for _, n in socket.if_nameindex()}
+                r = names <= {"lo", "eth0"}
+            except OSError:
+                pass
+        _BRIDGE.append(r)
+    return _BRIDGE[0]
+
+
+class MdnsResponder:
+    """Minimal mDNS / DNS-SD responder (RFC 6762/6763) that announces OMT sources on the LAN.
+
+    libomt on Linux announces its sources through an avahi-daemon. Where none is reachable (a
+    server or container without avahi) the sources would be invisible to vMix, which finds
+    OMT sources only by discovery, so this announces them instead: PTR _omt._tcp.local ->
+    "HOST (Name)", SRV -> <host>-mv.local:port, an empty TXT and the host's A record per
+    network interface. Answers queries, announces new sources and says goodbye (TTL 0) when
+    a source goes away."""
+    GROUP, PORT = "224.0.0.251", 5353
+    SERVICE = ("_omt", "_tcp", "local")
+    ENUM = ("_services", "_dns-sd", "_udp", "local")
+    TTL_PTR, TTL = 4500, 120
+
+    def __init__(self):
+        self.services = {}                    # instance name -> port
+        self.lock = threading.Lock()
+        self.sock = None
+        self.ifaces = []
+        host = re.sub(r"[^a-z0-9-]", "-", socket.gethostname().split(".")[0].lower()) or "multiview"
+        self.host = (host[:50] + "-mv", "local")
+        self.error = ""
+
+    # -- public ---------------------------------------------------------------
+    def register(self, instance, port):
+        if not instance or not port:
+            return
+        if not self._start():
+            return
+        with self.lock:
+            self.services[instance] = port
+        log.info("mDNS: announcing OMT source %r on port %d (%s)", instance, port,
+                 ", ".join(ip for _, ip in self.ifaces))
+        self._announce([instance], self.TTL_PTR, self.TTL)
+        threading.Timer(1.0, self._announce, args=([instance], self.TTL_PTR, self.TTL)).start()
+
+    def unregister(self, instance):
+        with self.lock:
+            port = self.services.pop(instance, None)
+        if port and self.sock:
+            self._announce([instance], 0, 0, ports={instance: port})      # goodbye
+
+    def status(self):
+        return {"running": self.sock is not None, "error": self.error,
+                "interfaces": [ip for _, ip in self.ifaces], "sources": sorted(self.services)}
+
+    # -- socket -----------------------------------------------------------------
+    def _start(self):
+        with self.lock:
+            if self.sock is not None:
+                return True
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if hasattr(socket, "SO_REUSEPORT"):
+                    try:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    except OSError:
+                        pass
+                s.bind(("", self.PORT))
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+                self.ifaces = lan_interfaces()
+                joined = []
+                for name, ip in self.ifaces:
+                    try:
+                        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                     socket.inet_aton(self.GROUP) + socket.inet_aton(ip))
+                        joined.append((name, ip))
+                    except OSError as e:
+                        log.warning("mDNS: cannot join on %s (%s): %s", name or ip, ip, e)
+                if not joined:
+                    raise OSError("no network interface to announce on")
+                self.ifaces = joined
+                s.settimeout(1.0)
+                self.sock = s
+                self.error = ""
+            except OSError as e:
+                self.error = f"mDNS announcing not possible: {e}"
+                log.warning("%s - OMT sources have to be added by address", self.error)
+                return False
+        threading.Thread(target=self._run, name="mdns", daemon=True).start()
+        return True
+
+    def _run(self):
+        while True:
+            s = self.sock
+            if s is None:
+                return
+            try:
+                data, src = s.recvfrom(9000)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            try:
+                self._handle(data, src)
+            except Exception as e:              # malformed packets must never stop us
+                log.debug("mDNS: bad packet from %s: %s", src, e)
+
+    # -- DNS encoding -----------------------------------------------------------
+    @staticmethod
+    def _name(labels):
+        out = b""
+        for lab in labels:
+            b = lab.encode("utf-8")[:63]
+            out += bytes([len(b)]) + b
+        return out + b"\0"
+
+    @staticmethod
+    def _rr(labels, rtype, ttl, rdata, flush=False):
+        return (MdnsResponder._name(labels)
+                + struct.pack("!HHIH", rtype, (0x8001 if flush else 1), ttl, len(rdata)) + rdata)
+
+    @staticmethod
+    def _read_name(data, off):
+        labels, jumps, end = [], 0, None
+        while True:
+            n = data[off]
+            if n == 0:
+                off += 1
+                break
+            if n & 0xC0 == 0xC0:                    # compression pointer
+                if end is None:
+                    end = off + 2
+                off = ((n & 0x3F) << 8) | data[off + 1]
+                jumps += 1
+                if jumps > 20:
+                    raise ValueError("name loop")
+                continue
+            labels.append(data[off + 1:off + 1 + n].decode("utf-8", "replace"))
+            off += 1 + n
+        return tuple(labels), (end if end is not None else off)
+
+    def _records(self, instances, ttl_ptr, ttl, ip, ports=None):
+        """(answers, additionals) for the given instances, with this interface's address."""
+        ports = ports or self.services
+        ans, add = [], []
+        for inst in instances:
+            port = ports.get(inst)
+            if not port:
+                continue
+            full = (inst,) + self.SERVICE
+            ans.append(self._rr(self.SERVICE, 12, ttl_ptr, self._name(full)))
+            add.append(self._rr(full, 33, ttl, struct.pack("!HHH", 0, 0, port) + self._name(self.host), True))
+            add.append(self._rr(full, 16, ttl, b"\0", True))
+        if instances:
+            add.append(self._rr(self.host, 1, ttl, socket.inet_aton(ip), True))
+        return ans, add
+
+    @staticmethod
+    def _message(answers, additionals, qid=0, questions=b"", qcount=0):
+        return (struct.pack("!HHHHHH", qid, 0x8400, qcount, len(answers), 0, len(additionals))
+                + questions + b"".join(answers) + b"".join(additionals))
+
+    def _send_all(self, build):
+        """Send a multicast message out of every interface, built for that interface's IP."""
+        s = self.sock
+        if s is None:
+            return
+        for _, ip in self.ifaces:
+            msg = build(ip)
+            if not msg:
+                continue
+            try:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+                s.sendto(msg, (self.GROUP, self.PORT))
+            except OSError as e:
+                log.debug("mDNS: send on %s failed: %s", ip, e)
+
+    def _announce(self, instances, ttl_ptr, ttl, ports=None):
+        def build(ip):
+            ans, add = self._records(instances, ttl_ptr, ttl, ip, ports)
+            # announcements carry everything as answers
+            return self._message(ans + add, []) if ans else b""
+        self._send_all(build)
+
+    def _handle(self, data, src):
+        if len(data) < 12:
+            return
+        qid, flags, qd = struct.unpack("!HHH", data[:6])
+        if flags & 0x8000:                          # a response, not a query
+            return
+        off, wanted, qbytes = 12, [], b""
+        for _ in range(qd):
+            start = off
+            labels, off = self._read_name(data, off)
+            qtype, qclass = struct.unpack("!HH", data[off:off + 4])
+            off += 4
+            wanted.append((tuple(x.lower() for x in labels), labels, qtype))
+            qbytes += data[start:off] if not (data[start] & 0xC0) else b""
+        with self.lock:
+            services = dict(self.services)
+        if not services:
+            return
+        lower = {i.lower(): i for i in services}
+        instances, enum, host = set(), False, False
+        for low, labels, qtype in wanted:
+            if low == self.SERVICE and qtype in (12, 255):
+                instances.update(services)
+            elif low == self.ENUM and qtype in (12, 255):
+                enum = True
+            elif len(low) == 4 and low[1:] == self.SERVICE and qtype in (33, 16, 255):
+                if low[0] in lower:
+                    instances.add(lower[low[0]])
+            elif low == self.host and qtype in (1, 255):
+                host = True
+        if not (instances or enum or host):
+            return
+        legacy = src[1] != self.PORT               # one-shot querier: unicast reply, its id
+        ttl_cap = 10 if legacy else None
+
+        def build(ip):
+            ans, add = self._records(sorted(instances), ttl_cap or self.TTL_PTR,
+                                     ttl_cap or self.TTL, ip, services)
+            if enum:
+                ans.append(self._rr(self.ENUM, 12, ttl_cap or self.TTL_PTR, self._name(self.SERVICE)))
+            if host and not instances:
+                ans.append(self._rr(self.host, 1, ttl_cap or self.TTL, socket.inet_aton(ip), True))
+            if not ans:
+                return b""
+            if legacy:
+                return self._message(ans, add, qid, qbytes, qd if qbytes else 0)
+            return self._message(ans, add)
+
+        if legacy:
+            ip = primary_ip()
+            for _, i in self.ifaces:                 # answer with the address in the asker's net
+                if i.rsplit(".", 1)[0] == src[0].rsplit(".", 1)[0]:
+                    ip = i
+            try:
+                self.sock.sendto(build(ip), src)
+            except OSError:
+                pass
+        else:
+            self._send_all(build)
+
+
+MDNS = MdnsResponder()
+
+
+def omt_announce(address, port):
+    """Announce an OMT source ourselves when libomt can't (no avahi-daemon reachable)."""
+    if _LIBS.get("omt_mdns") is False and address and port:
+        MDNS.register(address, port)
+
+
+def omt_unannounce(address):
+    if address:
+        MDNS.unregister(address)
 
 
 class NDISink:
@@ -1071,8 +1359,10 @@ class OMTSink:
         self.fr.AspectRatio, self.fr.ColorSpace = w / h, 709
         self.fr.DataLength = w * h * 2
         self.tick = 10_000_000 * d / n                         # OMT timestamps: 100 ns units
-        log.info("OMT source %r created %s%s", self.ocfg["name"], omt_address(self.lib, self.inst),
+        self.address = omt_address(self.lib, self.inst)
+        log.info("OMT source %r created %s%s", self.ocfg["name"], self.address,
                  f", port {self.port}" if self.port else "")
+        omt_announce(self.address, self.port)
 
     def send(self, frame):
         self.fr.Data = frame.ctypes.data
@@ -1084,6 +1374,7 @@ class OMTSink:
         return self.lib.omt_send_connections(self.inst) if self.inst else None
 
     def close(self):
+        omt_unannounce(getattr(self, "address", ""))
         if self.inst:
             self.lib.omt_send_destroy(self.inst)
             self.inst = None
@@ -1161,34 +1452,13 @@ def make_sink(ocfg):
     raise SystemExit(f"Unknown output.type {t!r}")
 
 
-def display_command(cfg, W, H):
-    """ffplay reading raw UYVY from stdin. Timestamps come from the arrival time, so it simply
-    shows every frame as soon as it arrives, whatever rate we send at (50 fps live, idle_fps idle)."""
-    d = cfg["display"]
-    cmd = [cfg["ffplay"], "-hide_banner", "-loglevel", "error", "-nostats",
-           "-window_title", cfg["output"].get("name") or "RTMP Multiview",
-           "-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0",
-           "-use_wallclock_as_timestamps", "1",
-           "-f", "rawvideo", "-pixel_format", "uyvy422", "-video_size", f"{W}x{H}",
-           "-framerate", str(cfg["output"]["fps"]), "-an", "-sn"]
-    if d.get("fullscreen"):
-        cmd += ["-fs"]
-    else:
-        cmd += ["-x", str(int(d.get("width") or 1280)), "-y", str(int(d.get("height") or 720))]
-    return cmd + ["-i", "pipe:0"]
-
-
 class Output:
     """Sends frames from its own thread so a slow or hung sink can never stall the
-    compositor: if the sink is busy the newest frame replaces the waiting one.
+    compositor: if the sink is busy the newest frame replaces the waiting one."""
 
-    on_close: called (and the output stops) when the sink's process exits by itself,
-    used for the display window so closing it ends the program."""
-
-    def __init__(self, sink, kind, on_close=None):
+    def __init__(self, sink, kind):
         self.type = kind
         self.sink = sink
-        self.on_close = on_close
         self.ok = self.sink is None
         self.error = ""
         self.sent = 0
@@ -1197,7 +1467,6 @@ class Output:
         self._pending = None
         self._cv = threading.Condition()
         self._busy_since = 0.0
-        self._killed = False
         self._stop = False
         self._thread = None
         if self.sink is not None:
@@ -1221,7 +1490,6 @@ class Output:
         if b and time.monotonic() - b > 3.0:          # sink hung for 3 s: kill it
             log.error("%s stuck, restarting it", self.type)
             self._busy_since = 0.0
-            self._killed = True              # our kill, not the user closing the window
             try:
                 self.sink.kill()
             except Exception:
@@ -1275,16 +1543,6 @@ class Output:
             except Exception as e:
                 self._busy_since = 0.0
                 self.ok, self.error = False, str(e) or e.__class__.__name__
-                killed, self._killed = self._killed, False
-                if self.on_close and not self._stop and not killed:
-                    log.info("%s closed", self.type)
-                    self._stop = True
-                    try:
-                        self.sink.close()
-                    except Exception:
-                        pass
-                    self.on_close()
-                    return
                 log.error("%s output failed: %s - restarting in 3 s", self.type, self.error)
                 try:
                     self.sink.close()
@@ -1453,6 +1711,7 @@ class ChanOMT:
         if not self.inst:
             raise RuntimeError("omt_send_create failed")
         self.address = omt_address(self.lib, self.inst)
+        omt_announce(self.address, self.port)
         self.vf, self.af = OMTSink.MediaFrame(), OMTSink.MediaFrame()
 
     def send_video(self, frame, w, h, n, d, inter, ts):
@@ -1478,6 +1737,7 @@ class ChanOMT:
         return self.lib.omt_send_connections(self.inst)
 
     def close(self):
+        omt_unannounce(self.address)
         if self.inst:
             self.lib.omt_send_destroy(self.inst)
             self.inst = None
@@ -2124,7 +2384,12 @@ class ChannelOutput:
                 "receivers": self.conns, "live": self.live, "video": video,
                 "audio_channels": (self.achan if self.mapped_audio else 0) if self.live else 0,
                 "sent": self.sent, "dropped": self.dropped, "underruns": self.underruns,
-                "discovery": _LIBS.get("omt_mdns") if self.type == "omt" else None}
+                "discovery": (None if self.type != "omt" or _LIBS.get("omt_mdns") is None else
+                              bool(_LIBS.get("omt_mdns")) or self.address in MDNS.services),
+                "mdns_error": MDNS.error if self.type == "omt" else "",
+                "network_warning": ("This container is not on the host network, so vMix can't see "
+                                    "this source. Start it with docker-compose.ingest.yml."
+                                    if self.enabled and docker_bridge_network() else "")}
 
 
 # ----------------------------------------------------------------------------
@@ -2470,12 +2735,6 @@ class App:
         self.stopping = threading.Event()
         kind = (o.get("type") or "ndi").lower() if o.get("enabled", True) else "off"
         self.output = Output(make_sink(o), kind)
-        self.display = None
-        if self._display_wanted():
-            d = self.cfg["display"]
-            cmd = display_command(self.cfg, self.layout.W, self.layout.H)
-            self.display = Output(PipeSink(cmd), "display",
-                                  on_close=self._display_closed if d.get("exit_on_close", True) else None)
         self.mode = ""
         self.boot = secrets.token_hex(4)          # lets browsers notice a restart
         self.previews = {}
@@ -2496,20 +2755,6 @@ class App:
         self._disp = [[METER_FLOOR, METER_FLOOR] for _ in range(4)]
         self._hold = [[METER_FLOOR, METER_FLOOR, 0.0, 0.0] for _ in range(4)]
         self._last_t = time.monotonic()
-
-    def _display_wanted(self):
-        e = self.cfg["display"].get("enabled", "auto")
-        if isinstance(e, str) and e.lower() == "auto":
-            if IS_WIN:
-                return True
-            has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-            under_systemd = bool(os.environ.get("INVOCATION_ID"))
-            return has_gui and not under_systemd
-        return bool(e) and str(e).lower() not in ("0", "false", "no", "off")
-
-    def _display_closed(self):
-        log.info("display window closed - exiting")
-        self.stopping.set()
 
     # -- config ------------------------------------------------------------
     def _load(self):
@@ -2536,12 +2781,6 @@ class App:
             local = os.path.join(APP_DIR, "ffmpeg.exe" if IS_WIN else "ffmpeg")
             if os.path.isfile(local):
                 cfg["ffmpeg"] = local
-        if cfg.get("ffplay") == "ffplay":       # next to the program, else next to ffmpeg, else PATH
-            exe = "ffplay.exe" if IS_WIN else "ffplay"
-            for d in (APP_DIR, os.path.dirname(cfg["ffmpeg"])):
-                if d and os.path.isfile(os.path.join(d, exe)):
-                    cfg["ffplay"] = os.path.join(d, exe)
-                    break
         while len(cfg["inputs"]) < 4:
             cfg["inputs"].append({"name": f"Channel {len(cfg['inputs']) + 1}", "url": ""})
         return cfg
@@ -2720,9 +2959,8 @@ class App:
         for inp in self.inputs:
             inp.start()
         t_next = time.monotonic()
-        log.info("running %dx%d @ %g fps (idle %s fps), output=%s, display=%s",
-                 self.layout.W, self.layout.H, self.fps, self.cfg.get("idle_fps"),
-                 self.output.type, "on" if self.display else "off")
+        log.info("running %dx%d @ %g fps (idle %s fps), output=%s",
+                 self.layout.W, self.layout.H, self.fps, self.cfg.get("idle_fps"), self.output.type)
         started = beat = time.monotonic()
         while not self.stopping.is_set():
             t0 = time.monotonic()
@@ -2731,7 +2969,7 @@ class App:
                 log.info("alive %s · memory %s · %d threads · mode %s · %s",
                          fmt_dur(t0 - started), rss_text(), threading.active_count(), self.mode,
                          ", ".join(f"{i.idx + 1}:{i.state}" for i in self.inputs))
-            sinks = [s for s in (self.output, self.display) if s and s.active]
+            sinks = [self.output] if self.output.active else []
             previews = [p for p in self.previews.values() if p.active]
             rate, self.mode = self._rate(sinks, previews)
             period = 1.0 / rate
@@ -2762,8 +3000,6 @@ class App:
         for inp in self.inputs:
             inp.stop()
         self.output.stop()
-        if self.display:
-            self.display.stop()
         for p in self.previews.values():
             p.stop()
 
@@ -2795,15 +3031,13 @@ class App:
         }
 
     def status(self):
-        o, d = self.output, self.display
-        rate, _ = self._rate([s for s in (o, d) if s and s.active],
+        o = self.output
+        rate, _ = self._rate([o] if o.active else [],
                              [p for p in self.previews.values() if p.active])
         return {
             "mode": self.mode, "rate": rate,
             "viewers": sum(p.viewers for p in self.previews.values()),
             "boot": self.boot,
-            "display": {"enabled": d is not None, "running": bool(d and d.active and d.ok),
-                        "error": d.error if d else ""},
             "output": {"type": o.type, "name": self.cfg["output"]["name"],
                        "size": f"{self.layout.W}x{self.layout.H}", "fps": self.fps,
                        "enabled": o.sink is not None,
@@ -3376,7 +3610,7 @@ function render(s){
   r.meta.textContent=m;
   if(i.out&&i.out.type!=='off')r.meta.textContent+=' · '+i.out.type.toUpperCase()+' out'+(i.out.receivers?' ('+i.out.receivers+')':'');
   const cc=cards[i.index];
-  if(cc){cc.state=i.state;cardState(i.index,i.state);const t=outText(i.out);cc.ostat.textContent=t;cc.ostat.classList.toggle('err',!!(i.out&&i.out.error))}
+  if(cc){cc.state=i.state;cardState(i.index,i.state);const t=outText(i.out);cc.ostat.textContent=t;cc.ostat.classList.toggle('err',!!(i.out&&(i.out.error||i.out.network_warning)))}
   [0,1].forEach(c=>{const v=i.state==='live'&&i.has_audio?i.levels[c]:null;
    r.bars[c].style.width=(100-(v===null?0:Math.max(0,Math.min(100,(v+60)/60*100))))+'%';
    r.dbs[c].textContent=i.state!=='live'?'':(i.has_audio===false?'no audio':(v===null?'silent':v.toFixed(1)+' dB'))});
@@ -3551,7 +3785,8 @@ function outText(o){
  if(o.error)return t+': '+o.error;
  const parts=[t, o.live?(o.video+(o.audio_channels?' + '+o.audio_channels+' ch audio':' (no audio, silence)')):'sending slate (no live feed)'];
  if(o.receivers!=null)parts.push(o.receivers+' connection'+(o.receivers===1?'':'s'));
- if(o.discovery===false&&o.port)parts.push('not announced on the network, add it in vMix by address: omt://'+location.hostname+':'+o.port);
+ if(o.network_warning)return t+': '+o.network_warning;
+ if(o.discovery===false&&o.port)parts.push('not announced on the network ('+(o.mdns_error||'mDNS not available')+'), add it by address: omt://'+location.hostname+':'+o.port);
  return parts.join(' · ');
 }
 function cardState(k,st){const c=cards[k];if(!c)return;
@@ -3998,6 +4233,18 @@ def watch_launcher(app):
         log.debug("launcher watch not available: %s", e)
 
 
+def primary_ip():
+    """This machine's address on the network (the one used for outgoing traffic)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))        # no packet is sent; just picks the outgoing interface
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description="RTMP Multiview: 4 stream pulls -> 2x2 grid -> NDI/OMT")
@@ -4006,12 +4253,8 @@ def main():
                     help=f"config file (default {default_cfg}, created if missing)")
     ap.add_argument("--hash-password", action="store_true",
                     help="ask for a password, print its hash for web.password / MV_PASSWORD, and exit")
-    g = ap.add_mutually_exclusive_group()
-    g.add_argument("--display", dest="display", action="store_true", default=None,
-                   help="show the multiview in a window (needs a desktop)")
-    g.add_argument("--no-display", "--headless", dest="display", action="store_false",
-                   help="no window, run in the background / on a server")
-    ap.add_argument("--fullscreen", action="store_true", help="window in fullscreen (implies --display)")
+    # older versions had a local window; these flags are accepted and ignored
+    ap.add_argument("--headless", "--no-display", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--no-output", action="store_true", help="don't send NDI/OMT, ignore output.enabled")
     args = ap.parse_args()
     if args.hash_password:
@@ -4030,11 +4273,6 @@ def main():
     threading.excepthook = lambda a: log.error("thread %s crashed", a.thread.name if a.thread else "?",
                                                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
     overrides = {}
-    if args.fullscreen:
-        overrides[("display", "fullscreen")] = True
-        overrides[("display", "enabled")] = True
-    if args.display is not None:
-        overrides[("display", "enabled")] = args.display
     if args.no_output:
         overrides[("output", "enabled")] = False
     path = args.config
@@ -4085,6 +4323,9 @@ def main():
             log.info("web UI on %s://%s:%s/ (%s)", scheme, w.get("bind", "0.0.0.0"), w["port"],
                      "no login" if auth.open else
                      "public view, login for settings" if auth.public else "login required")
+            log.info("open %s://localhost:%s/ in a browser on this computer%s", scheme, w["port"],
+                     "" if w.get("bind", "0.0.0.0") in ("127.0.0.1", "::1", "localhost")
+                     else f" (other computers: {scheme}://{primary_ip()}:{w['port']}/)")
         except (OSError, ssl.SSLError) as e:
             log.error("web UI disabled - cannot listen on port %s: %s", w["port"], e)
     try:

@@ -4,10 +4,9 @@
 #   ./install.sh          base install (ffmpeg, python, web UI, systemd service)
 #   ./install.sh --ndi    + NDI 6 runtime (libndi) for output.type "ndi"
 #   ./install.sh --omt    + build libomt/libvmx from source for output.type "omt"
-#   ./install.sh --desktop        + "RTMP Multiview" app launcher (fullscreen window) for
-#                                   machines with a desktop; config in ~/.config/rtmp-multiview/
-#   ./install.sh --autostart      (with --desktop) start the fullscreen multiview at login
-#   ./install.sh --no-service     don't enable the headless background service
+#   ./install.sh --no-service     install only, don't enable the background service
+#
+# Everything is used from the browser: http://<this machine>:8080/
 #
 # Options can be combined. Re-running is safe: it updates the program and keeps
 # /etc/rtmp-multiview/config.json.
@@ -15,15 +14,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 WITH_NDI=0
 WITH_OMT=0
-WITH_DESKTOP=0
-WITH_AUTOSTART=0
 WITH_SERVICE=1
 for a in "$@"; do
   case "$a" in
     --ndi) WITH_NDI=1 ;;
     --omt) WITH_OMT=1 ;;
-    --desktop) WITH_DESKTOP=1 ;;
-    --autostart) WITH_DESKTOP=1; WITH_AUTOSTART=1 ;;
+    --desktop|--autostart) echo "$a: the local window was removed in v1.3; open http://<host>:8080/ in a browser instead"; exit 1 ;;
     --no-service) WITH_SERVICE=0 ;;
     *) echo "unknown option: $a"; exit 1 ;;
   esac
@@ -101,42 +97,17 @@ if [[ $WITH_OMT -eq 1 ]]; then
   echo "    set \"type\": \"omt\" in /etc/rtmp-multiview/config.json to use it"
 fi
 
-# command line launchers
+# command line launcher
 cat > /usr/local/bin/rtmp-multiview <<'EOF'
 #!/bin/sh
-# headless / command line: rtmp-multiview [config.json] [--display|--fullscreen|--no-output]
+# rtmp-multiview [config.json] [--no-output]
 exec /usr/bin/python3 /opt/rtmp-multiview/multiview.py "$@"
 EOF
-cat > /usr/local/bin/rtmp-multiview-gui <<'EOF'
-#!/bin/sh
-# fullscreen window for a desktop session, per-user config (created on first start)
-cfg="${XDG_CONFIG_HOME:-$HOME/.config}/rtmp-multiview/config.json"
-exec /usr/bin/python3 /opt/rtmp-multiview/multiview.py "$cfg" --fullscreen "$@"
-EOF
-chmod 755 /usr/local/bin/rtmp-multiview /usr/local/bin/rtmp-multiview-gui
-
-if [[ $WITH_DESKTOP -eq 1 ]]; then
-  echo "==> Desktop launcher"
-  # Intel GPU video decode drivers (i965 = Haswell/2014 Mac mini, iHD = newer) for "hwaccel": "vaapi"
-  if [[ "$arch" == "x86_64" ]]; then
-    apt-get install -y --no-install-recommends i965-va-driver intel-media-va-driver vainfo || true
-  fi
-  cat > /usr/share/applications/rtmp-multiview.desktop <<'EOF'
-[Desktop Entry]
-Type=Application
-Name=RTMP Multiview
-Comment=2x2 multiview of RTMP feeds (fullscreen; press f to toggle, q to quit)
-Exec=/usr/local/bin/rtmp-multiview-gui
-Icon=video-display
-Terminal=false
-Categories=AudioVideo;Video;
-EOF
-  if [[ $WITH_AUTOSTART -eq 1 ]]; then
-    install -d /etc/xdg/autostart
-    cp /usr/share/applications/rtmp-multiview.desktop /etc/xdg/autostart/rtmp-multiview.desktop
-    echo "    autostart at login enabled (/etc/xdg/autostart/rtmp-multiview.desktop)"
-  fi
-fi
+chmod 755 /usr/local/bin/rtmp-multiview
+# the local window (desktop launcher) was removed in v1.3: clean up files of older installs
+for f in /usr/local/bin/rtmp-multiview-gui /usr/share/applications/rtmp-multiview.desktop /etc/xdg/autostart/rtmp-multiview.desktop; do
+  if [[ -e "$f" ]]; then rm -f "$f"; fi
+done
 
 systemctl daemon-reload
 systemctl enable --now avahi-daemon
@@ -150,8 +121,4 @@ if [[ $WITH_SERVICE -eq 1 ]]; then
 else
   systemctl disable --now rtmp-multiview 2>/dev/null || true
   echo "Done (no background service)."
-fi
-if [[ $WITH_DESKTOP -eq 1 ]]; then
-  echo "Desktop: start \"RTMP Multiview\" from the app menu, or run rtmp-multiview-gui."
-  [[ $WITH_SERVICE -eq 1 ]] && echo "  Note: the service already uses port 8080; the desktop app then runs without its own web UI."
 fi

@@ -15,7 +15,7 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; fails=$((fails + 1)); }
 cleanup() {
   docker logs mvapp-$$ > "$CFG/app.log" 2>&1 || true
-  docker rm -f mvsrc-$$ mvapp-$$ mvpub-$$ >/dev/null 2>&1 || true
+  docker rm -f mvsrc-$$ mvapp-$$ mvpub-$$ mvomt-$$ >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -150,6 +150,41 @@ c1=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/status)
 c2=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/config)
 c3=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/)
 [ "$c1" = "200" ] && [ "$c3" = "200" ] && [ "$c2" = "401" ] && pass "public view: page + status open, settings need login"   || fail "public view gave status=$c1 page=$c3 config=$c2"
+
+# OMT discovery: on its own (bridge) Docker network the settings warn that vMix can't see it
+warn=$(curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; print(json.load(sys.stdin)["inputs"][0]["out"].get("network_warning",""))')
+[ -n "$warn" ] && pass "bridge network: settings warn about OMT visibility" || fail "no bridge-network warning"
+
+# OMT discovery on the host network without avahi: the program announces its sources with its
+# own mDNS responder; browse for them like vMix does and receive from the address found
+OCFG=$(mktemp -d)
+cat > "$OCFG/config.json" <<CFGEOF
+{"web": {"port": 18090},
+ "inputs": [{"name": "Disc", "url": "rtmp://127.0.0.1:1/none", "out": {"type": "omt", "name": "CI mDNS"}},
+            {"name": "Two", "url": ""}, {"name": "Three", "url": ""}, {"name": "Four", "url": ""}]}
+CFGEOF
+chmod -R a+rwX "$OCFG"
+docker run -d --name mvomt-$$ --network host -e MV_PASSWORD="$PW" -v "$OCFG:/config" "$IMG" >/dev/null
+for i in $(seq 1 30); do curl -fs http://127.0.0.1:18090/healthz >/dev/null 2>&1 && break; sleep 1; done
+found=""
+for i in $(seq 1 10); do
+  found=$(python3 "$(dirname "$0")/mdns_browse.py" 3 || true)
+  echo "$found" | grep -q "(CI mDNS)" && break
+  sleep 1
+done
+echo "    mDNS browse: $found"
+addr=$(echo "$found" | python3 -c 'import sys,json
+for s in json.load(sys.stdin):
+    if s["name"].endswith("(CI mDNS)") and s["ip"] and s["port"]: print("omt://%s:%d" % (s["ip"], s["port"])); break' 2>/dev/null || true)
+if [ -n "$addr" ]; then
+  pass "OMT source announced on the network (mDNS, no avahi) at $addr"
+  r3=$(docker exec -i mvomt-$$ python3 - "$addr" 3 < "$(dirname "$0")/omt_recv.py" || true)
+  echo "    discovered source: $r3"
+  echo "$r3" | python3 -c 'import sys,json; r=json.load(sys.stdin); sys.exit(0 if r["video_fps"]>=3 and r["audio"]>0 else 1)' \
+    && pass "discovered OMT source delivers picture + sound" || fail "discovered OMT source: $r3"
+else
+  fail "OMT source not found by mDNS browse"; docker logs mvomt-$$ 2>&1 | grep -iE "mdns|omt" | tail -10
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then echo "All smoke tests passed"; else

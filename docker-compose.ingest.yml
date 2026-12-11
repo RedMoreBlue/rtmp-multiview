@@ -6,14 +6,17 @@
 # shares the host's network here (the web UI is then on http://<host>:8080 directly).
 # OMT is built into the image. NDI is not included (licence): to use NDI, download the NDI
 # SDK for Linux, copy lib/x86_64-linux-gnu/libndi.so.6 into ./ndi next to this file.
-# OMT sources are announced on the LAN through the HOST's avahi-daemon (D-Bus socket mounted
-# below): on the host run  apt install avahi-daemon . Without it OMT still works, but vMix has
-# to add each source by its address (shown under the channel in the settings).
+# OMT and NDI sources are announced on the LAN automatically (mDNS), so vMix lists them under
+# its OMT / NDI sources. OMT uses the host's avahi-daemon when there is one (D-Bus socket mounted
+# below), otherwise the program announces the sources itself. Allow mDNS (UDP 5353) and the
+# OMT/NDI ports (TCP 6400-6600, 5960-6100) in the host firewall.
 # Each channel output needs about 100-300 MB of memory and 0.3-0.5 CPU core at 1080p50.
 services:
   multiview:
     network_mode: host
     ports: !reset []
+    environment:
+      MV_HOST_NETWORK: "1"
     volumes:
       - ./ndi:/opt/ndi:ro
       - /var/run/dbus:/var/run/dbus
