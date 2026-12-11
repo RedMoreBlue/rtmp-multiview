@@ -115,11 +115,11 @@ DEFAULT_CONFIG = {
     "hwaccel": "",                     # "" = software decode; "auto", "vaapi" (Intel iGPU on Linux), "d3d11va" ...
     "decoder_threads": 2,              # threads per input (0 = ffmpeg default: one per core, much more CPU)
     "clock": True,
-    "clock_caption": "",               # text under the clock, e.g. "TALLINN LOCAL TIME"
-    "clock_timezone": "Europe/Tallinn",  # IANA name for the clock; "" = the machine's own zone
+    "clock_caption": "",               # text under the clock, e.g. "LOCAL TIME"
+    "clock_timezone": "",              # IANA name for the clock (e.g. "Europe/London"); "" = the machine's own zone
     # The clock is corrected against these NTP servers (first that answers). If none answers
     # it shows the machine's own time. [] = machine time only.
-    "ntp_servers": ["ee.pool.ntp.org", "pool.ntp.org"],
+    "ntp_servers": ["pool.ntp.org", "time.cloudflare.com"],
     "ntp_interval": 900,               # seconds between NTP checks
     "audio_meters": True,
     # Listen to one channel's sound in the browser (speaker buttons on the tiles). While
@@ -2449,7 +2449,7 @@ def load_timezone(name):
         from zoneinfo import ZoneInfo
         return ZoneInfo(name)
     except Exception:
-        raise ValueError(f"Unknown time zone {name!r} (use a name like Europe/Tallinn)")
+        raise ValueError(f"Unknown time zone {name!r} (use a name like Europe/London)")
 
 
 class Clock:
@@ -3933,9 +3933,9 @@ select.in{font-family:inherit}
   <div class="actions"><button class="btn primary" id="alogin" type="button">Unlock</button><span id="aerr" class="note err"></span></div>
  </div>
  <form id="cfg" hidden autocomplete="off">
-  <div class="card"><label for="caption">Text under the clock</label><input id="caption" class="in" maxlength="80" placeholder="TALLINN LOCAL TIME">
-   <label for="tz">Clock time zone</label><input id="tz" class="in" list="tzs" maxlength="64" spellcheck="false" autocapitalize="off" placeholder="Europe/Tallinn (empty = the server's own)">
-   <datalist id="tzs"><option value="Europe/Tallinn"><option value="Europe/Helsinki"><option value="Europe/Riga"><option value="Europe/Vilnius"><option value="Europe/Stockholm"><option value="Europe/Berlin"><option value="Europe/London"><option value="UTC"></datalist>
+  <div class="card"><label for="caption">Text under the clock</label><input id="caption" class="in" maxlength="80" placeholder="LOCAL TIME">
+   <label for="tz">Clock time zone</label><input id="tz" class="in" list="tzs" maxlength="64" spellcheck="false" autocapitalize="off" placeholder="e.g. Europe/London (empty = the server's own)">
+   <datalist id="tzs"><option value="UTC"></datalist>
    <div class="note ostat" id="clockinfo"></div></div>
   <div id="chans"></div>
   <div class="card"><label for="pout">Whole multiview as a network source</label>
@@ -4297,6 +4297,7 @@ $('hooktest').onclick=async()=>{
  const j=r?await r.json().catch(()=>({})):{};
  $('hookmsg').textContent=r&&r.ok?'Test message sent - check the chat':'Failed: '+(j.error||(r?r.status:'offline'));
 };
+try{const dl=$('tzs');(Intl.supportedValuesOf?Intl.supportedValuesOf('timeZone'):[]).forEach(z=>{const o=document.createElement('option');o.value=z;dl.appendChild(o)})}catch(e){}
 $('alogin').onclick=async()=>{
  $('aerr').textContent='';
  const r=await fetch('api/login',{method:'POST',headers:H,body:JSON.stringify({password:$('apw').value})});

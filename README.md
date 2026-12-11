@@ -1,7 +1,7 @@
 # RTMP Multiview (developed with AI)
 
-> This project was written with an AI coding assistant (Claude) and tested by a human on
-> real playout workflows. Review it like any other code before relying on it.
+> This project was written with an AI coding assistant (Claude) and tested by a human.
+> Review it like any other code before relying on it.
 
 Pulls up to 4 RTMP (or HLS/SRT) feeds, builds a labelled 2×2 grid at 1920×1080 and shows it
 **live in any web browser**: a TV or monitor in fullscreen, a laptop, or a phone, on the LAN or
@@ -22,12 +22,12 @@ machine: `http://localhost:8080/`). Each tile shows:
   has been down, and that it keeps retrying
 
 A clock sits in the middle so a frozen picture is obvious. You can put a line of text under it
-(e.g. `TALLINN LOCAL TIME`). The clock shows the time in `clock_timezone` (default
-`Europe/Tallinn`, changeable in ⚙ settings) and is corrected against internet time servers
-(`ntp_servers`, default `ee.pool.ntp.org` then `pool.ntp.org`). If no time server answers it
-shows the machine's own time. The settings panel shows which source is used and how far off
-the machine clock is. A Docker container's own clock is the host's clock; only its time zone
-was UTC, which is why it used to show the wrong hour.
+(e.g. `LOCAL TIME`). The clock shows the time in `clock_timezone` (any IANA name such as
+`Europe/London` or `America/New_York`, changeable in ⚙ settings; empty = the machine's own
+zone) and is corrected against internet time servers (`ntp_servers`, default `pool.ntp.org`
+then `time.cloudflare.com`). If no time server answers it shows the machine's own time. The
+settings panel shows which source is used and how far off the machine clock is. In Docker the
+machine's zone is `TZ` (UTC unless set), so set the time zone in ⚙ settings or `TZ` in `.env`.
 
 An empty channel is retried every 10 s (`reconnect_delay`) and keeps showing NO SIGNAL while
 retrying, so it lights up on its own as soon as someone starts streaming to it. A feed that was
@@ -189,7 +189,7 @@ No extra environment settings are needed. The default compose file publishes por
 all of the host's addresses (`MV_HTTP_BIND=0.0.0.0`), so other machines open
 `http://<server>:8080/`. Only `MV_PASSWORD` is required. If it doesn't open:
 
-- the host firewall must allow TCP 8080 (`ufw allow 8080/tcp`, or your company firewall);
+- the host firewall must allow TCP 8080 (`ufw allow 8080/tcp`, or the network firewall);
 - `MV_HTTP_BIND` in `.env` must not be `127.0.0.1` (that's only for use behind Caddy);
 - with `docker-compose.ingest.yml` the container uses the host's network directly, so the
   `ports:` mapping doesn't apply and the web UI listens on the host's port 8080. Then also allow
@@ -272,7 +272,7 @@ Notes:
 
 ### A TV as the display
 
-Any small PC, Mac mini or stick computer with a browser works as a TV box: open
+Any small PC or stick computer with a browser works as a TV box: open
 `http://<server>:8080/` in fullscreen (F), e.g. Chromium in kiosk mode at login
 (`chromium --kiosk http://<server>:8080/`). The page reconnects by itself after network
 drops or a server restart, and keeps the screen awake while it's open. The multiview itself
@@ -312,16 +312,17 @@ config (see [Security and internet access](#security-and-internet-access)).
 
 ## 3. Stream URLs
 
-Use the RTMP URL. It has lower latency (about 1–2 s) than HLS (about 10 s or more):
+Enter the URL the multiview should pull (play) each feed from. RTMP has lower latency
+(about 1–2 s) than HLS (about 10 s or more):
 
 ```
-rtmp://<videolevels-server>/<app>/<streamkey>
+rtmp://<server>/<app>/<stream>
 ```
 
-The stream key works as a playback URL because Videolevels uses the same app/stream name for
-publishing and playing. Treat these URLs like passwords: whoever has one can also push into
-that channel. HLS (`https://…/playlist.m3u8`), SRT (`srt://host:port?streamid=…`), RTSP and
-UDP URLs work too.
+Many RTMP servers use the same app/stream name for publishing and playing, so the publish URL
+often works as the playback URL too. Treat such URLs like passwords: whoever has one may also
+be able to push into that channel. HLS (`https://…/playlist.m3u8`), SRT
+(`srt://host:port?streamid=…`), RTSP and UDP URLs work too.
 
 ### Input buffer (`input_buffer_ms`, default 1000)
 
@@ -345,7 +346,7 @@ Memory: 1 s of buffer is about 45 MB per live 1080p50 feed.
 
 | where | how |
 |-------|-----|
-| Docker (company server) | `docker compose up -d` (+ `docker-compose.ingest.yml` for OMT/NDI outputs) |
+| Docker (server) | `docker compose up -d` (+ `docker-compose.ingest.yml` for OMT/NDI outputs) |
 | Linux (LXC, VM, server) | `./install.sh` (systemd service; add `--omt`/`--ndi` for network outputs) |
 | Windows | double-click `rtmp-multiview.exe` (see [Windows version](#7-windows-version)) |
 
@@ -392,8 +393,8 @@ AVX2. Then set `"type": "omt"` and restart. `omt_quality` can be `default`, `low
 ## Ingest outputs
 
 Optional, off by default. Every channel can also be sent on to the LAN as its **own** OMT or
-NDI source, so the multiviewer works as an ingest server: all international feeds (RTMP, SRT,
-HLS …) come in here, and vMix takes the ones it needs as OMT/NDI inputs. Set it per channel in
+NDI source, so the multiviewer works as an ingest server: remote feeds (RTMP, SRT, HLS …)
+come in here, and vMix (or any other OMT/NDI receiver) takes the ones it needs as inputs. Set it per channel in
 ⚙ settings → *Send this channel on to the network*: **OMT** (preferred: open source, built
 into the Docker image) or **NDI** (needs the NDI runtime), a source name, and the format.
 
@@ -418,7 +419,7 @@ into the Docker image) or **NDI** (needs the NDI runtime), a source name, and th
 In config.json it's an `"out"` block per input:
 
 ```json
-{"name": "Kalev", "url": "srt://…", "out": {"type": "omt", "name": "Kalev", "format": "source"}}
+{"name": "Camera 2", "url": "srt://…", "out": {"type": "omt", "name": "Camera 2", "format": "source"}}
 ```
 
 Cost per 1080p50 channel output: about 0.3–0.5 CPU core and 100–300 MB of memory on top of the
@@ -518,7 +519,7 @@ minute. Short drops that recover within the alert time only show up in the event
 - `input_args`: extra ffmpeg input args for every feed, e.g. `["-rw_timeout", "10000000"]`
 - per-input `"args"` work the same for a single feed
 - `clock`: `false` hides the clock; `clock_caption`: text under it (also editable in the web UI)
-- `clock_timezone` (default `Europe/Tallinn`, `""` = the machine's zone), `ntp_servers`
-  (default `["ee.pool.ntp.org", "pool.ntp.org"]`, `[]` = machine clock only), `ntp_interval`
+- `clock_timezone` (default `""` = the machine's zone, or an IANA name), `ntp_servers`
+  (default `["pool.ntp.org", "time.cloudflare.com"]`, `[]` = machine clock only), `ntp_interval`
   (s, default 900)
 - `audio_meters`: `false` disables audio metering (saves a little CPU)

@@ -22,7 +22,7 @@ services:
       # chat webhook for alerts (Slack/Discord/Teams); also settable in the web UI
       MV_ALERT_WEBHOOK: ${MV_ALERT_WEBHOOK:-}
       # time zone of the log lines (the on-screen clock has its own setting in the web UI)
-      TZ: ${TZ:-Europe/Tallinn}
+      TZ: ${TZ:-UTC}
       # only X-Forwarded-* headers from the Caddy container are believed
       MV_TRUSTED_PROXIES: caddy
     volumes:

@@ -38,11 +38,11 @@
   "hwaccel": "",
   "decoder_threads": 2,
   "clock": true,
-  "clock_caption": "TALLINN LOCAL TIME",
-  "clock_timezone": "Europe/Tallinn",
+  "clock_caption": "LOCAL TIME",
+  "clock_timezone": "",
   "ntp_servers": [
-    "ee.pool.ntp.org",
-    "pool.ntp.org"
+    "pool.ntp.org",
+    "time.cloudflare.com"
   ],
   "audio_meters": true,
   "input_buffer_ms": 1000,

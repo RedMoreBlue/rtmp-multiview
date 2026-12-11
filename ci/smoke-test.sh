@@ -43,7 +43,8 @@ cat > "$CFG/config.json" <<EOF
              "out": {"type": "omt", "name": "CI CH1", "format": "1080i50"}},
             {"name": "CI refused", "url": "rtmp://mvsrc:1936/live/$KEY",
              "out": {"type": "omt", "name": "CI CH2"}},
-            {"name": "Three", "url": ""}, {"name": "Four", "url": ""}]}
+            {"name": "Three", "url": ""}, {"name": "Four", "url": ""}],
+ "clock_timezone": "Europe/Berlin"}
 EOF
 chmod -R a+rwX "$CFG"
 docker run -d --name mvapp-$$ --network "$NET" -p 18080:8080 -e MV_PASSWORD="$PW" \
@@ -111,10 +112,10 @@ done
 
 docker logs mvapp-$$ 2>&1 | grep -q "$KEY" && fail "stream key appears in the logs" || pass "stream key not in logs"
 
-# clock: time zone database present, Tallinn by default
+# clock: time zone database present, zone from the config
 clk=$(curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; c=json.load(sys.stdin)["clock"]; print(c["timezone"], c["utc_offset"], c["source"])')
 echo "    clock: $clk"
-echo "$clk" | grep -qE '^Europe/Tallinn \+0[23]00' && pass "clock in Europe/Tallinn" || fail "clock: $clk"
+echo "$clk" | grep -qE '^Europe/Berlin \+0[12]00' && pass "clock in the configured zone (Europe/Berlin)" || fail "clock: $clk"
 
 # OMT channel outputs, received inside the container with libomt
 docker exec mvapp-$$ python3 -c 'import ctypes; ctypes.CDLL("libomt.so"); ctypes.CDLL("libvmx.so")'   && pass "libomt + libvmx load" || fail "OMT libraries don't load"
