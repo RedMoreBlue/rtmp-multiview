@@ -339,8 +339,10 @@ class Input:
         self.cfg_in = cfg
         self.frame = None            # UYVY tile currently shown (np array)
         self.q = deque()             # jitter buffer of received tiles: (tile, frame number)
-        # media time of the tile on screen, from ffmpeg's showinfo@mvtile log line per frame;
+        # media time of the tile on screen (timestamp of each tile from ffmpeg, PtsFeed);
         # the browser audio monitor follows it
+        self._ptsfeed = None
+        self._tatt = 0
         self._plock = threading.Lock()
         self._vk = 0                 # tiles received this attempt
         self._tpts = deque()         # timestamps of tiles _tpts0, _tpts0+1, ...
@@ -441,6 +443,8 @@ class Input:
 
     def stop(self):
         self.stopping = True
+        if self._ptsfeed is not None:
+            self._ptsfeed.close()
         self._kill()
         self.wake.set()
         self.chan.end_attempt()
@@ -664,8 +668,13 @@ class Input:
     def _cmd(self):
         L, cfg = self.app.layout, self.app.cfg
         vf = (f"scale={L.vid_w}:{L.vid_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
-              f"format=yuv420p,pad={L.vid_w}:{L.vid_h}:(ow-iw)/2:(oh-ih)/2,format=uyvy422,"
-              "showinfo@mvtile=checksum=0")
+              f"format=yuv420p,pad={L.vid_w}:{L.vid_h}:(ow-iw)/2:(oh-ih)/2,format=uyvy422")
+        if self._ptsfeed is not None:
+            self._ptsfeed.close()
+        self._tatt += 1
+        att = self._tatt
+        self._ptsfeed = PtsFeed(self.on_tile_pts, lambda: att == self._tatt and not self.stopping)
+        vf += "," + self._ptsfeed.vf()
         hw = str(cfg.get("hwaccel") or "").strip()
         # Few threads per input: ffmpeg's default (one per CPU core, for decoder AND filters)
         # costs 3-4x more CPU in thread overhead than it saves for a 1080p50 tile.
@@ -719,16 +728,6 @@ class Input:
                 self._lv.append((self.audio_t, ch, v))
                 continue
             if "Parsed_ametadata" in line:      # "frame:N pts:..." headers
-                continue
-            if "showinfo@mvtile" in line:       # timestamp of each tile
-                m = SHOWINFO_RE.search(line)
-                if m:
-                    self.on_tile_pts(float(m.group(1)))
-                continue
-            if "Parsed_showinfo" in line:       # ingest output: one line per frame
-                m = SHOWINFO_RE.search(line)
-                if m:
-                    self.chan.on_frame_pts(float(m.group(1)))
                 continue
             if line.startswith("Output #"):
                 in_output = True          # ignore our own output streams
@@ -1749,14 +1748,69 @@ def fps_ratio(fps):
     return int(round(fps * 1000)), 1000
 
 
-SHOWINFO_RE = re.compile(r"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:(-?[0-9.]+(?:e[-+]?[0-9]+)?)")
+PTS_TIME_RE = re.compile(rb"pts_time:(-?[0-9.]+(?:e[-+]?[0-9]+)?)")
+
+
+class PtsFeed:
+    """Timestamp of every frame of one ffmpeg output, from the metadata filter printing to
+    its own local TCP socket. (Not from showinfo on stderr: ffmpeg 7 runs filter graphs in
+    parallel threads and their multi-part log lines get mixed up.)"""
+
+    def __init__(self, cb, alive):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        s.settimeout(0.5)
+        self.sock, self.cb, self.alive = s, cb, alive
+        threading.Thread(target=self._run, daemon=True, name="pts").start()
+
+    def vf(self):
+        """Filters to append to the output's -vf (no effect on the picture)."""
+        port = self.sock.getsockname()[1]
+        return ("metadata=mode=add:key=mvts:value=1,metadata=mode=print:key=mvts:direct=1:"
+                f"file=tcp\\\\://127.0.0.1\\\\:{port}")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _run(self):
+        conn = None
+        while conn is None:
+            if not self.alive():
+                return
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+        conn.settimeout(None)
+        buf = b""
+        try:
+            while True:
+                d = conn.recv(4096)
+                if not d or not self.alive():
+                    return
+                buf += d
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    m = PTS_TIME_RE.search(line)
+                    if m:
+                        self.cb(float(m.group(1)))
+        except OSError:
+            pass
+        finally:
+            conn.close()
 
 
 def chan_vf(preset):
     """ffmpeg filters for a channel output: nothing but the pixel format for 'source',
     else deinterlace (only interlaced input) -> scale/pad -> frame rate -> interlace."""
     if preset is None:
-        return "showinfo=checksum=0,format=uyvy422"
+        return "format=uyvy422"
     w, h, inter, fps = preset
     n, d = fps_ratio(fps * 2 if inter else fps)
     vf = (f"yadif=mode=send_field:deint=interlaced,"
@@ -1764,8 +1818,7 @@ def chan_vf(preset):
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={n}/{d}")
     if inter:
         vf += ",interlace=scan=tff:lowpass=complex"
-    # showinfo logs every output frame's timestamp, which pairs it with the right audio
-    return vf + ",showinfo=checksum=0,format=uyvy422"
+    return vf + ",format=uyvy422"
 
 
 # largest buffer the settings allow (multiview and ingest output). Memory: a second of buffer
@@ -2174,7 +2227,7 @@ class ChannelOutput:
         self.inp, self.app = inp, inp.app
         self.cv = threading.Condition()
         self.q = deque()                  # (frame number, UYVY frame)
-        # A/V pairing by media time: ffmpeg logs each frame's timestamp (showinfo) and sends
+        # A/V pairing by media time: ffmpeg reports each frame's timestamp (PtsFeed) and sends
         # gap-free audio starting at time 0, so frame n gets exactly the samples of its time.
         self._att = 0                     # ffmpeg attempt; older readers stop adding data
         self._reset_sync()
@@ -2238,9 +2291,12 @@ class ChannelOutput:
             self._reset_sync()
         lv = self._listen()
         vport = lv.getsockname()[1]
+        att = self._att
+        pf = PtsFeed(self.on_frame_pts, lambda: att == self._att)
+        self._listeners.append(pf.sock)
         # passthrough: every filtered frame exactly once (no duplicates), so the frames on the
-        # socket match the timestamps logged by showinfo one to one
-        args = ["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", chan_vf(self.preset),
+        # socket match the timestamps one to one
+        args = ["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", chan_vf(self.preset) + "," + pf.vf(),
                 "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "uyvy422", f"tcp://127.0.0.1:{vport}"]
         threading.Thread(target=self._video_reader, args=(lv,), daemon=True).start()
         aport = None
@@ -2422,7 +2478,7 @@ class ChannelOutput:
         self._last_pts = None
 
     def on_frame_pts(self, t):
-        """Timestamp of the next output frame, from ffmpeg's showinfo log line."""
+        """Timestamp of the next output frame (PtsFeed)."""
         with self.cv:
             self._pts.append(t)
             if len(self._pts) > 2000:         # frames not coming: don't pile up
