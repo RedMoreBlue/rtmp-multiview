@@ -82,8 +82,9 @@ while time.time() < end:
         res["rate"] = f"{f.FrameRateN}/{f.FrameRateD}"
         res["interlaced"] = bool(f.Flags & 1)
         if mode == "sync" and f.Data:
-            row = ctypes.string_at(f.Data + (f.Height // 2) * f.Stride + f.Width // 2, f.Width)
-            lum = sum(row[1::2]) / max(1, len(row[1::2]))       # Y bytes of UYVY, centre row
+            x0 = (f.Width // 2 - 40) * 2                           # 80 px around the centre
+            row = ctypes.string_at(f.Data + (f.Height // 2) * f.Stride + x0, 160)
+            lum = sum(row[1::2]) / 80.0                             # Y bytes of UYVY
             if lum > 180 >= prev_lum:
                 flashes.append(f.Timestamp)
             prev_lum = lum

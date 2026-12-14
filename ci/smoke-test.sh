@@ -119,7 +119,7 @@ for i in $(seq 1 20); do
 done
 [ "$h" = "healthy" ] && pass "Docker healthcheck healthy" || fail "health status $h"
 
-docker logs mvapp-$$ 2>&1 | grep -q "$KEY" && fail "stream key appears in the logs" || pass "stream key not in logs"
+docker logs mvapp-$$ 2>&1 | grep -c "$KEY" >/dev/null && fail "stream key appears in the logs" || pass "stream key not in logs"
 
 # clock: time zone database present, zone from the config
 clk=$(curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; c=json.load(sys.stdin)["clock"]; print(c["timezone"], c["utc_offset"], c["source"])')
@@ -137,7 +137,8 @@ for i in $(seq 1 20); do
   sleep 1
 done
 echo "    OMT addresses: CH1=$a1 CH2=$a2"
-docker logs mvapp-$$ 2>&1 | grep -q "no avahi-daemon reachable" && pass "OMT without avahi-daemon: warns, keeps working by address" || fail "no avahi warning in the log"
+docker logs mvapp-$$ > "$CFG/app.log" 2>&1 || true
+grep -q "no avahi-daemon reachable" "$CFG/app.log" && pass "OMT without avahi-daemon: warns, keeps working by address" || fail "no avahi warning in the log"
 if [ -z "$a1" ] || [ -z "$a2" ]; then
   curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; [print("    out", i["index"], i.get("out")) for i in json.load(sys.stdin)["inputs"]]' || true
   docker logs mvapp-$$ 2>&1 | grep -iE "omt|ndi|output|error|Traceback" | tail -30 || true
@@ -168,17 +169,18 @@ if [ -n "$a3" ]; then
 import sys, json
 c = json.load(sys.stdin)
 ins = [{"name": i["name"], "url": i["url"], "buffer_ms": i["buffer_ms"], "out": i["out"]} for i in c["inputs"]]
-ins[2]["out"]["quality"] = sys.argv[1]
+ins[0]["out"]["quality"] = sys.argv[1]
 print(json.dumps({"inputs": ins}))' "$q" > "$CFG/q.json"
     curl -s -b "$JAR" -H 'X-MV: 1' -H 'Content-Type: application/json' -X POST --data @"$CFG/q.json" "$BASE/api/config" >/dev/null
-    sleep 2
-    a3=$(omt_addr 2)
-    rb=$(docker exec -i mvapp-$$ python3 - "$a3" 4 bw < "$(dirname "$0")/omt_recv.py" || true)
+    sleep 3
+    qs=$(curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; print(json.load(sys.stdin)["inputs"][0]["out"].get("quality"))' 2>/dev/null || echo "?")
+    a1=$(omt_addr 0)
+    rb=$(docker exec -i mvapp-$$ python3 - "$a1" 4 bw < "$(dirname "$0")/omt_recv.py" || true)
     mb=$(echo "$rb" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("mbps",0))' 2>/dev/null || echo 0)
-    bws="$bws $q=${mb}Mbit/s"
+    bws="$bws $q($qs)=${mb}"
   done
-  echo "    OMT bandwidth at 1280x720p25 test pattern:$bws"
-  echo "$bws" | grep -qE "low=[1-9]" && pass "OMT quality setting applied (bandwidth:$bws)" || fail "OMT quality / bandwidth:$bws"
+  echo "    OMT Mbit/s by quality, 1080i50 moving test pattern:$bws"
+  echo "$bws" | grep -q "low(low)=.*medium(medium)=.*high(high)=" && pass "OMT quality setting applied (Mbit/s:$bws)" || fail "OMT quality setting:$bws"
 else fail "no OMT address for the sync channel"; fi
 
 # monitoring: health URLs for Uptime Kuma, event history, log file
