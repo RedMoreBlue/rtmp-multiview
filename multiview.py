@@ -1695,7 +1695,7 @@ class PtsFeed:
     def __init__(self, cb, alive):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind(("127.0.0.1", 0))
-        s.listen(1)
+        s.listen(4)
         s.settimeout(0.5)
         self.sock, self.cb, self.alive = s, cb, alive
         threading.Thread(target=self._run, daemon=True, name="pts").start()
@@ -1713,33 +1713,32 @@ class PtsFeed:
             pass
 
     def _run(self):
-        conn = None
-        while conn is None:
-            if not self.alive():
-                return
+        """ffmpeg opens a new connection each time it rebuilds the filter graph (it often
+        does after the first frames): read them all, one after the other, in order."""
+        while self.alive():
             try:
                 conn, _ = self.sock.accept()
             except socket.timeout:
                 continue
             except OSError:
                 return
-        conn.settimeout(None)
-        buf = b""
-        try:
-            while True:
-                d = conn.recv(4096)
-                if not d or not self.alive():
-                    return
-                buf += d
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
-                    m = PTS_TIME_RE.search(line)
-                    if m:
-                        self.cb(float(m.group(1)))
-        except OSError:
-            pass
-        finally:
-            conn.close()
+            conn.settimeout(None)
+            buf = b""
+            try:
+                while True:
+                    d = conn.recv(4096)
+                    if not d or not self.alive():
+                        break
+                    buf += d
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        m = PTS_TIME_RE.search(line)
+                        if m:
+                            self.cb(float(m.group(1)))
+            except OSError:
+                pass
+            finally:
+                conn.close()
 
 
 def chan_vf(preset):
