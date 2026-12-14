@@ -347,8 +347,7 @@ class Input:
         self._tpts0 = 0
         self.shown_pts = None
         self.shown_t = 0.0
-        self.src_ach = 0             # audio channels of the source (from ffmpeg's stream info)
-        self._ach_url = ""
+        self.src_ach = 0             # audio channels of the source this attempt (stream info)
         self.src_fps = 0.0           # nominal source frame rate from the stream info
         self._prebuffering = True
         self._acc = 0.5
@@ -695,8 +694,7 @@ class Input:
                            for c in range(1, n + 1)))
             cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-af", af, "-f", "null", "-"]
         # output 3: small PCM copy of the audio for listening in the browser
-        cmd += self.monitor.ffmpeg_args(bool(cfg.get("audio_monitor", True)),
-                                        self.src_ach if self._ach_url == self.url else 0)
+        cmd += self.monitor.ffmpeg_args(bool(cfg.get("audio_monitor", True)))
         # outputs 4/5 (ingest): full picture + all audio to local sockets for NDI/OMT
         return cmd + self.chan.ffmpeg_args()
 
@@ -757,15 +755,8 @@ class Input:
                     hz = int(m.group(2))
                     self.has_audio = True
                     self.audio_info = f"{m.group(1)} {hz / 1000:g}k {m.group(3).strip()}"
-                    n = layout_channels(m.group(3)) or 2
-                    known = self.src_ach if self._ach_url == self.url else 0
-                    self.src_ach, self._ach_url = n, self.url
-                    if self.monitor.mapped and (n > 2) != (known > 2):
-                        # listening takes channels 1-2 of a multichannel feed (not a downmix
-                        # of all of them): needs the channel count, so start over once
-                        log.info("[%d] %d audio channels: restarting once to listen to 1-2",
-                                 self.idx + 1, n)
-                        self.restart_attempt()
+                    if not self.src_ach:          # first audio track: the one listened to
+                        self.src_ach = layout_channels(m.group(3)) or 2
             low = line.lower()
             if any(k in low for k in ERROR_HINTS):
                 self._lines.append(line[-200:])
@@ -824,6 +815,7 @@ class Input:
             self._reset_buffer()
             self.peak = [-math.inf] * MAX_METERS
             self.meter_n = 0
+            self.src_ach = 0
             self._lines.clear()
             self._kill_reason = None
             self._got_frame = False
@@ -1912,7 +1904,6 @@ class AudioMonitor:
         self._fifo = deque()              # int16 arrays (samples x 2): the last MAX_Q_S seconds
         self._abase = 0                   # sample number of the first sample in _fifo
         self._aend = 0                    # sample number after the last received sample
-        self.pan12 = False
         self._lsock = None
         self.last_data = 0.0
         self.acv = threading.Condition()  # AAC side
@@ -1923,7 +1914,7 @@ class AudioMonitor:
     def available(self):
         return bool(self.mapped and self.inp.has_audio and self.inp.state == STATE_LIVE)
 
-    def ffmpeg_args(self, enabled, nch=0):
+    def ffmpeg_args(self, enabled):
         self.end_attempt()
         self.mapped = bool(enabled and not self.no_audio)
         with self.cv:
@@ -1932,10 +1923,8 @@ class AudioMonitor:
             self._abase = self._aend = 0
         if not self.mapped:
             return []
-        # multichannel feed: listen to channels 1-2 as they are (not a downmix of all)
-        self.pan12 = nch > 2
-        af = ("pan=stereo|c0=c0|c1=c1," if self.pan12 else "") + \
-            "aresample=async=1:min_hard_comp=0.02:first_pts=0"
+        # all channels as they are (no downmix); the reader keeps channels 1-2
+        af = "aresample=async=1:min_hard_comp=0.02:first_pts=0"
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind(("127.0.0.1", 0))
         s.listen(1)
@@ -1943,7 +1932,7 @@ class AudioMonitor:
         self._lsock = s
         threading.Thread(target=self._reader, args=(s,), daemon=True,
                          name=f"mon{self.inp.idx + 1}").start()
-        return ["-map", "0:a:0?", "-vn", "-sn", "-dn", "-af", af, "-ac", str(self.CH), "-ar", str(self.SR),
+        return ["-map", "0:a:0?", "-vn", "-sn", "-dn", "-af", af, "-ar", str(self.SR),
                 "-c:a", "pcm_s16le", "-f", "s16le", f"tcp://127.0.0.1:{s.getsockname()[1]}"]
 
     def end_attempt(self):
@@ -1965,7 +1954,13 @@ class AudioMonitor:
                 return                    # attempt over
         conn.settimeout(None)
         att = self._att
-        step = self.CH * 2
+        # the PCM has all the source's channels: their number is in ffmpeg's stream info,
+        # printed before any audio flows
+        t0 = time.monotonic()
+        while not self.inp.src_ach and time.monotonic() - t0 < 5 and att == self._att:
+            time.sleep(0.02)
+        ch = self.inp.src_ach or 2
+        step = ch * 2
         pend = b""
         cap = int(self.MAX_Q_S * self.SR)
         try:
@@ -1983,7 +1978,10 @@ class AudioMonitor:
                     if att != self._att:
                         return
                     self.last_data = time.monotonic()
-                    self._fifo.append(np.frombuffer(data[:n * step], np.int16).reshape(n, self.CH))
+                    a = np.frombuffer(data[:n * step], np.int16).reshape(n, ch)
+                    # listen to channels 1-2 as they are; mono on both sides
+                    a = np.repeat(a, 2, axis=1) if ch == 1 else a[:, :2].copy()
+                    self._fifo.append(a)
                     self._aend += n
                     while self._fifo and self._aend - self._abase - len(self._fifo[0]) > cap:
                         self._abase += len(self._fifo.popleft())

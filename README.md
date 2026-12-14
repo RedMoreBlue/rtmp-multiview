@@ -80,7 +80,7 @@ listens to what they want. The sound is AAC at 128 kbit/s (`"audio_monitor_kbps"
 sync with the picture: every tile frame carries its timestamp and the server sends exactly the
 sound of the frame on screen (`"audio_monitor_lead_ms"`, default 150, is how far ahead it sends
 it to cover the browser's audio buffer; measured within ±50 ms in Chrome). For a multichannel
-feed you hear channels 1–2 as they are, not a downmix of all channels. The server only encodes a channel
+feed you hear channels 1–2 as they are, not a downmix of all channels (mono: on both sides). The server only encodes a channel
 while someone listens to it, one encoder per channel shared by all its listeners (a few % of
 one CPU core). Current browsers decode it themselves with exact timing; older ones fall back
 to their built-in player, which runs about a second behind the picture. A dimmed speaker means
