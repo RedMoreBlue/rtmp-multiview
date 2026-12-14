@@ -155,7 +155,7 @@ DEFAULT_CONFIG = {
     ],
 }
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 ALLOWED_SCHEMES = ("rtmp://", "rtmps://", "rtmpt://", "rtmpe://", "srt://", "http://",
                    "https://", "rtsp://", "rtsps://", "udp://", "rtp://", "tcp://")
