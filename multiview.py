@@ -266,7 +266,8 @@ STATE_STANDBY = "standby"
 VIDEO_RE = re.compile(r"Stream #\d+:\d+.*?: Video: (\w+).*?, (\d{2,5})x(\d{2,5})")
 AUDIO_RE = re.compile(r"Stream #\d+:\d+.*?: Audio: (\w+).*?, (\d+) Hz, ([^,]+)")
 FPS_RE = re.compile(r"([\d.]+) fps")
-LEVEL_RE = re.compile(r"lavfi\.astats\.([12])\.Peak_level=(\S+)")
+LEVEL_RE = re.compile(r"lavfi\.astats\.([1-8])\.Peak_level=(\S+)")
+MAX_METERS = 8
 
 # (substring in ffmpeg stderr, lower case) -> human readable reason. First match wins.
 REASONS = [
@@ -344,7 +345,7 @@ class Input:
         self.delay_s = 0.0           # current buffer depth in seconds
         self._last_b = None          # buffer setting last applied by playout()
         self.underruns = 0
-        self._lv = deque(maxlen=600) # (time, channel, dBFS) for delayed audio meters
+        self._lv = deque(maxlen=2400) # (time, channel, dBFS) for delayed audio meters
         self.last_frame_t = 0.0
         self.started_t = 0.0
         self.live_since = 0.0
@@ -354,7 +355,8 @@ class Input:
         self.info = ""               # e.g. "h264 1920x1080 50fps"
         self.audio_info = ""         # e.g. "aac 48k stereo"
         self.has_audio = None        # None = unknown yet
-        self.peak = [-math.inf, -math.inf]
+        self.peak = [-math.inf] * MAX_METERS
+        self.meter_n = 0             # audio channels measured this attempt (all-channel meters)
         self.audio_t = 0.0
         self.last_error = ""
         self.measured_fps = 0.0
@@ -550,20 +552,31 @@ class Input:
                 self.frame = self.q.popleft()
             self._depth = float(len(self.q))
 
+    def meter_channels(self):
+        """Meters asked for in the settings: 2 (channels 1-2, default) or 8 (all, up to 8)."""
+        try:
+            return MAX_METERS if int(self.cfg_in.get("meter_channels") or 2) > 2 else 2
+        except (TypeError, ValueError):
+            return 2
+
     def levels(self):
-        """Peak dBFS per channel matching the picture currently shown; -inf when silent/stale."""
+        """Peak dBFS per channel matching the picture currently shown; -inf when silent/stale.
+        Two values, or one per channel of the source (up to 8) with all-channel meters."""
+        n = 2 if self.meter_channels() == 2 else max(1, min(MAX_METERS, self.meter_n or 2))
         t = time.monotonic() - self.delay_s
-        found = [None, None]                    # (timestamp, dB) per channel
+        found = [None] * n                      # (timestamp, dB) per channel
+        left = n
         for ts, ch, v in reversed(self._lv):
-            if ts <= t and found[ch] is None:
+            if ch < n and ts <= t and found[ch] is None:
                 found[ch] = (ts, v)
-                if found[0] and found[1]:
+                left -= 1
+                if not left:
                     break
         return [f[1] if f and t - f[0] < 0.6 else -math.inf for f in found]
 
     def status(self):
         now = time.monotonic()
-        lv = self.levels() if self.state == STATE_LIVE else [-math.inf, -math.inf]
+        lv = self.levels() if self.state == STATE_LIVE else []
         return {
             "index": self.idx + 1,
             "name": self.name,
@@ -615,13 +628,15 @@ class Input:
                   "-map", "0:v:0", "-an", "-sn", "-dn",
                   "-vf", vf, "-f", "rawvideo", "-pix_fmt", "uyvy422", "pipe:1"])
         if cfg.get("audio_meters", True):
-            # output 2: peak levels of embedded channels 1-2, printed to stderr.
-            # The video is stream-copied into the null muxer as well, so this output always
-            # has a stream even when the source has no audio (ffmpeg would abort otherwise).
-            af = ("aformat=channel_layouts=stereo,asetnsamples=n=2048:p=0,"
-                  "astats=metadata=1:reset=1,"
-                  "ametadata=mode=print:key=lavfi.astats.1.Peak_level,"
-                  "ametadata=mode=print:key=lavfi.astats.2.Peak_level")
+            # output 2: peak levels of embedded channels 1-2 (or of every channel, up to 8),
+            # printed to stderr. The video is stream-copied into the null muxer as well, so this
+            # output always has a stream even when the source has no audio (ffmpeg would abort
+            # otherwise).
+            n = self.meter_channels()
+            af = ("aformat=channel_layouts=stereo," if n == 2 else "") + (
+                "asetnsamples=n=2048:p=0,astats=metadata=1:reset=1,"
+                + ",".join(f"ametadata=mode=print:key=lavfi.astats.{c}.Peak_level"
+                           for c in range(1, n + 1)))
             cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-af", af, "-f", "null", "-"]
         # output 3: small PCM copy of the audio for listening in the browser
         cmd += self.monitor.ffmpeg_args(bool(cfg.get("audio_monitor", True)))
@@ -643,6 +658,8 @@ class Input:
                     v = -math.inf
                 ch = int(m.group(1)) - 1
                 self.peak[ch] = v
+                if ch >= self.meter_n:
+                    self.meter_n = ch + 1
                 self.audio_t = time.monotonic()
                 self._lv.append((self.audio_t, ch, v))
                 continue
@@ -734,7 +751,8 @@ class Input:
             self.info, self.audio_info, self.has_audio = "", "", None
             self.src_fps = 0.0
             self._reset_buffer()
-            self.peak = [-math.inf, -math.inf]
+            self.peak = [-math.inf] * MAX_METERS
+            self.meter_n = 0
             self._lines.clear()
             self._kill_reason = None
             self._got_frame = False
@@ -2975,17 +2993,26 @@ METER_TICKS = (0, -6, -12, -18, -24, -36, -48)
 
 
 class Meter:
-    """Two-channel vertical peak meter in UYVY, rendered from two precomputed images."""
+    """Vertical peak meter (2 channels, or n with all-channel meters) in UYVY, rendered from
+    two precomputed images."""
 
-    def __init__(self, layout, font):
-        self.w, self.h = layout.meter_w, layout.meter_h
-        w, h = self.w, self.h
-        self.label_h = max(12, even(w * 0.4))
+    def __init__(self, layout, font, n=2):
+        base = layout.meter_w
+        self.n, self.h = n, layout.meter_h
+        if n == 2:
+            self.w = w = base
+            bw = even(w * 0.3)
+            gap = even((w - 2 * bw) / 3)
+            self.bars = [(gap, bw), (w - gap - bw, bw)]
+        else:                                   # narrower bars, strip grows with the count
+            bw = max(2, int(base * 0.18) // 2 * 2)
+            gap = max(2, int(base * 0.08) // 2 * 2)
+            self.w = w = n * bw + (n + 1) * gap
+            self.bars = [(gap + k * (bw + gap), bw) for k in range(n)]
+        h = self.h
+        self.label_h = max(12, even(base * 0.4))
         self.top = even(h * 0.02) + 2
         self.bar_h = h - self.label_h - self.top
-        bw = even(w * 0.3)
-        gap = even((w - 2 * bw) / 3)
-        self.bars = [(gap, bw), (w - gap - bw, bw)]
         self.unlit = rgb_to_uyvy(self._draw(font, lit=False))
         self.lit = rgb_to_uyvy(self._draw(font, lit=True))
         self.absent = rgb_to_uyvy(self._draw_absent(font))
@@ -3004,12 +3031,15 @@ class Meter:
             for x, bw in self.bars:
                 d.rectangle([x, self._y(hi), x + bw - 1, self._y(lo) - 1], fill=on if lit else off)
             lo = hi
-        b0, b1 = self.bars[0][0] + self.bars[0][1], self.bars[1][0]
-        for t in METER_TICKS:
-            y = self._y(t)
-            d.line([b0 + 1, y, b1 - 2, y], fill=(150, 150, 150))
-        f = font(self.label_h - 2)
-        for (x, bw), txt in zip(self.bars, ("1", "2")):
+        for (xa, wa), (xb, _) in zip(self.bars, self.bars[1:]):     # ticks between bars
+            if xb - (xa + wa) < 3:
+                continue
+            for t in METER_TICKS:
+                y = self._y(t)
+                d.line([xa + wa + 1, y, xb - 2, y], fill=(150, 150, 150))
+        step = self.bars[1][0] - self.bars[0][0] if self.n > 1 else self.w
+        f = font(max(8, min(self.label_h - 2, step + 2)))
+        for (x, bw), txt in zip(self.bars, [str(k + 1) for k in range(self.n)]):
             d.text((x + bw // 2, self.h - self.label_h // 2), txt, font=f, fill=(200, 200, 200), anchor="mm")
         return np.asarray(im)
 
@@ -3043,6 +3073,13 @@ class Renderer:
         self.font_path = font_path
         self.cache = {}
         self.meter = Meter(layout, self.font)
+        self.meters = {2: self.meter}
+
+    def meter_for(self, n):
+        """Meter for n channels (built on first use)."""
+        if n not in self.meters:
+            self.meters[n] = Meter(self.L, self.font, n)
+        return self.meters[n]
 
     def font(self, size):
         key = ("font", size)
@@ -3228,8 +3265,8 @@ class App:
         self._snap = (0.0, b"")
         self._snap_lock = threading.Lock()
         # meter ballistics per input: displayed level, peak hold value, hold time
-        self._disp = [[METER_FLOOR, METER_FLOOR] for _ in range(4)]
-        self._hold = [[METER_FLOOR, METER_FLOOR, 0.0, 0.0] for _ in range(4)]
+        self._disp = [[METER_FLOOR] * MAX_METERS for _ in range(4)]
+        self._hold = [[METER_FLOOR] * MAX_METERS + [0.0] * MAX_METERS for _ in range(4)]
         self._last_t = time.monotonic()
 
     # -- config ------------------------------------------------------------
@@ -3321,7 +3358,13 @@ class App:
                     buf = max(0, min(MAX_BUFFER_MS, int(item["buffer_ms"])))
                 except (TypeError, ValueError):
                     raise ValueError(f"Input {i + 1}: buffer must be a number of milliseconds")
-            clean.append((name, url, out, buf))
+            mch = None
+            if item.get("meter_channels") is not None:
+                try:
+                    mch = MAX_METERS if int(item["meter_channels"]) > 2 else 2
+                except (TypeError, ValueError):
+                    raise ValueError(f"Input {i + 1}: audio meters must be 2 or 8")
+            clean.append((name, url, out, buf, mch))
         if tz is not None:
             tz = str(tz).strip()[:64]
             load_timezone(tz)
@@ -3334,18 +3377,24 @@ class App:
             penabled = bool(prog.get("enabled"))
             pname = " ".join(str(prog.get("name") or "").split())[:60] or "RTMP Multiview"
         with self.cfg_lock:
-            for i, (name, url, out, buf) in enumerate(clean):
+            for i, (name, url, out, buf, mch) in enumerate(clean):
                 inp = self.inputs[i]
                 inp.update(name, url)
                 entry = {**self.cfg["inputs"][i], "name": name, "url": url}
                 if buf is not None:
                     entry["buffer_ms"] = buf
+                restart = False
+                if mch is not None:
+                    restart = mch != inp.meter_channels()       # different meter filter
+                    entry["meter_channels"] = mch
                 if out is not None:
                     if inp.chan.configure(out):
-                        inp.restart_attempt()
+                        restart = True
                     entry["out"] = out
                 self.cfg["inputs"][i] = entry
                 inp.cfg_in = entry
+                if restart:
+                    inp.restart_attempt()
             if tz is not None:
                 self.clock.set_timezone(tz)
                 self.cfg["clock_timezone"] = tz
@@ -3385,12 +3434,13 @@ class App:
     def _meter_levels(self, i, inp, now, dt):
         lv = inp.levels()
         disp, hold = self._disp[i], self._hold[i]
-        for ch in range(2):
+        n = len(lv)
+        for ch in range(n):
             v = max(METER_FLOOR, lv[ch])
             disp[ch] = v if v >= disp[ch] else max(v, disp[ch] - 24.0 * dt)   # 24 dB/s fall
-            if v >= hold[ch] or now - hold[2 + ch] > 1.5:
-                hold[ch], hold[2 + ch] = v, now
-        return disp, hold[:2]
+            if v >= hold[ch] or now - hold[MAX_METERS + ch] > 1.5:
+                hold[ch], hold[MAX_METERS + ch] = v, now
+        return disp[:n], hold[:n]
 
     def compose(self):
         L, R, fr = self.layout, self.renderer, self.frame
@@ -3415,7 +3465,8 @@ class App:
                         blit(fr, R.meter.absent, mx, my)
                     else:
                         disp, hold = self._meter_levels(i, inp, now, dt)
-                        blit(fr, R.meter.render(disp, hold), mx, my)
+                        mt = R.meter_for(len(disp))
+                        blit(fr, mt.render(disp, hold), mx + L.meter_w - mt.w, my)
             else:
                 if state == STATE_OFFLINE:
                     detail = inp.last_error or "No signal"
@@ -3536,6 +3587,7 @@ class App:
         return {
             "inputs": [{"index": i.idx + 1, "name": i.name, "url": i.url, "state": i.state,
                         "buffer_ms": int(round(i.buffer_s() * 1000)),
+                        "meter_channels": i.meter_channels(),
                         "out": i.chan.config()} for i in self.inputs],
             "max_buffer_ms": MAX_BUFFER_MS,
             "caption": self.cfg.get("clock_caption") or "",
@@ -4149,7 +4201,7 @@ function render(s){
   const cc=cards[i.index];
   if(cc){cc.state=i.state;cardState(i.index,i.state);const t=outText(i.out);cc.ostat.textContent=t;cc.ostat.classList.toggle('err',!!(i.out&&(i.out.error||i.out.network_warning)));
    if(cc.bufnow)cc.bufnow.textContent=i.state==='live'?' · now '+i.buffered_ms+' ms':''}
-  [0,1].forEach(c=>{const v=i.state==='live'&&i.has_audio?i.levels[c]:null;
+  [0,1].forEach(c=>{const v=i.state==='live'&&i.has_audio&&i.levels[c]!=null?i.levels[c]:null;
    r.bars[c].style.width=(100-(v===null?0:Math.max(0,Math.min(100,(v+60)/60*100))))+'%';
    r.dbs[c].textContent=i.state!=='live'?'':(i.has_audio===false?'no audio':(v===null?'silent':v.toFixed(1)+' dB'))});
  });
@@ -4356,6 +4408,7 @@ async function loadConfig(){
    '<label class="bufl">Buffer <b class="bufv"></b><span class="note bufnow"></span></label>'+
    '<input class="buf" type="range" min="0" step="50">'+
    '<div class="note">More buffer rides out network hiccups but adds delay (also to the sound). 0 = no buffer.</div>'+
+   '<label>Audio meters on the multiview</label><select class="in mch"><option value="2">Channels 1-2</option><option value="8">All channels (up to 8)</option></select>'+
    '<label>Send this channel on to the network (ingest)</label>'+
    '<div class="outrow"><select class="in otype"><option value="off">Off</option><option value="omt">OMT</option><option value="ndi">NDI</option></select>'+
    '<select class="in ofmt" title="Picture format"></select>'+
@@ -4376,6 +4429,7 @@ async function loadConfig(){
   const bshow=()=>{bv.textContent=bs.value+' ms';ov.textContent=os.value+' ms'};
   bs.oninput=os.oninput=bshow; bshow();
   c.bufnow=d.querySelector('.bufnow');
+  d.querySelector('.mch').value=String(i.meter_channels||2);
   const oq=d.querySelector('.oq'); oq.value=i.out.quality||'default';
   const sync=()=>{const off=ot.value==='off';of.hidden=off;on.hidden=off;ow.hidden=off;c.ostat.hidden=off;oq.hidden=ot.value!=='omt'};
   ot.onchange=sync; sync();
@@ -4427,7 +4481,7 @@ $('apw').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('alogin').click(
 $('cfg').onsubmit=async e=>{
  e.preventDefault();
  const inputs=[...$('chans').children].map(d=>({name:d.querySelector('.nm').value,url:d.querySelector('.url').value,
-  buffer_ms:+d.querySelector('.buf').value,
+  buffer_ms:+d.querySelector('.buf').value,meter_channels:+d.querySelector('.mch').value,
   out:{type:d.querySelector('.otype').value,format:d.querySelector('.ofmt').value,name:d.querySelector('.oname').value,buffer_ms:+d.querySelector('.obuf').value,quality:d.querySelector('.oq').value}}));
  const pv=$('pout').value;
  const output={enabled:pv!=='off',type:pv!=='off'?pv:((lastCfg&&lastCfg.output.type)||'omt'),name:$('pname').value};

@@ -43,7 +43,7 @@ docker run -d --name mvsrc-$$ --network "$NET" --network-alias mvsrc --entrypoin
 docker run -d --name mvsync-$$ --network "$NET" --network-alias mvsync --entrypoint ffmpeg "$IMG" \
   -hide_banner -loglevel error -re \
   -f lavfi -i "color=c=0x2060a0:s=1280x720:r=25,format=yuv420p,drawbox=x=540:y=260:w=200:h=200:c=white:t=fill:enable='lt(mod(t\,2)\,0.04)'" \
-  -f lavfi -i "aevalsrc='if(lt(mod(t\,2)\,0.04)\,0.5*sin(2*PI*1000*t)\,0)':s=48000:c=stereo" \
+  -f lavfi -i "aevalsrc='if(lt(mod(t\,2)\,0.04)\,0.5*sin(2*PI*1000*t)\,0)':s=48000:c=quad" \
   -c:v libx264 -preset veryfast -bf 3 -g 50 -c:a aac -b:a 128k -f flv -listen 1 "rtmp://0.0.0.0:1935/live/sync" >/dev/null
 cat > "$CFG/config.json" <<EOF
 {"inputs": [{"name": "CI live", "url": "rtmp://mvsrc:1935/live/$KEY",
@@ -51,6 +51,7 @@ cat > "$CFG/config.json" <<EOF
             {"name": "CI refused", "url": "rtmp://mvsrc:1936/live/$KEY",
              "out": {"type": "omt", "name": "CI CH2"}},
             {"name": "Sync", "url": "rtmp://mvsync:1935/live/sync",
+             "meter_channels": 8,
              "out": {"type": "omt", "name": "CI SYNC", "format": "source"}},
             {"name": "Four", "url": ""}],
  "clock_timezone": "Europe/Berlin"}
@@ -182,6 +183,8 @@ print(json.dumps({"inputs": ins}))' "$q" > "$CFG/q.json"
   echo "    OMT Mbit/s by quality, 1080i50 moving test pattern:$bws"
   echo "$bws" | grep -q "low(low)=.*medium(medium)=.*high(high)=" && pass "OMT quality setting applied (Mbit/s:$bws)" || fail "OMT quality setting:$bws"
 else fail "no OMT address for the sync channel"; fi
+nlv=$(curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; i=json.load(sys.stdin)["inputs"]; print(len(i[2]["levels"]), len(i[0]["levels"]))' 2>/dev/null || echo "? ?")
+[ "$nlv" = "4 2" ] && pass "audio meters: all channels of a 4-channel feed, 1-2 by default" || fail "audio meter channels (4-ch feed, default feed): $nlv"
 
 # monitoring: health URLs for Uptime Kuma, event history, log file
 h1=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health")

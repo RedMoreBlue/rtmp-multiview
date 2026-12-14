@@ -17,7 +17,8 @@ machine: `http://localhost:8585/`). Each tile shows:
 - a tally: **LIVE** (green) / **NO SIGNAL** (red) / **CONNECTING** (amber) / **STANDBY**
   (blue, see power saving below) / **NOT SET**
 - incoming codec, resolution and nominal fps, plus the frame rate *actually* being received
-- peak meters for embedded audio channels 1–2 (or **NO AUDIO** if the stream has no audio track)
+- peak meters for embedded audio channels 1–2, or per channel for all channels (up to 8) of a
+  multichannel feed (**NO AUDIO** if the stream has no audio track)
 - when a feed is down: the reason (refused, not found, stream ended, stalled …), how long it
   has been down, and that it keeps retrying
 
@@ -526,3 +527,5 @@ minute. Short drops that recover within the alert time only show up in the event
   (default `["pool.ntp.org", "time.cloudflare.com"]`, `[]` = machine clock only), `ntp_interval`
   (s, default 900)
 - `audio_meters`: `false` disables audio metering (saves a little CPU)
+- per input, `"meter_channels": 8` shows a meter for every audio channel of that feed (up to 8;
+  default `2` = channels 1–2). Also in the web settings: *Audio meters on the multiview*.
