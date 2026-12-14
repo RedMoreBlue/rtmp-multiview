@@ -15,7 +15,7 @@ pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; fails=$((fails + 1)); }
 cleanup() {
   docker logs mvapp-$$ > "$CFG/app.log" 2>&1 || true
-  docker rm -f mvsrc-$$ mvapp-$$ mvpub-$$ mvomt-$$ >/dev/null 2>&1 || true
+  docker rm -f mvsrc-$$ mvsync-$$ mvapp-$$ mvpub-$$ mvomt-$$ >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -38,12 +38,21 @@ docker run -d --name mvsrc-$$ --network "$NET" --network-alias mvsrc --entrypoin
   -hide_banner -loglevel error -re -f lavfi -i testsrc2=size=1280x720:rate=25 \
   -f lavfi -i sine=frequency=700:sample_rate=48000 -c:v libx264 -preset ultrafast -tune zerolatency \
   -g 50 -c:a aac -ac 2 -f flv -listen 1 "rtmp://0.0.0.0:1935/live/$KEY" >/dev/null
+# A/V sync source: the centre flashes white together with a 1 kHz tone burst every 2 s;
+# H.264 with B-frames + AAC like a real encoder
+docker run -d --name mvsync-$$ --network "$NET" --network-alias mvsync --entrypoint ffmpeg "$IMG" \
+  -hide_banner -loglevel error -re \
+  -f lavfi -i "color=c=0x2060a0:s=1280x720:r=25,format=yuv420p,drawbox=x=540:y=260:w=200:h=200:c=white:t=fill:enable='lt(mod(t\,2)\,0.04)'" \
+  -f lavfi -i "aevalsrc='if(lt(mod(t\,2)\,0.04)\,0.5*sin(2*PI*1000*t)\,0)':s=48000:c=stereo" \
+  -c:v libx264 -preset veryfast -bf 3 -g 50 -c:a aac -b:a 128k -f flv -listen 1 "rtmp://0.0.0.0:1935/live/sync" >/dev/null
 cat > "$CFG/config.json" <<EOF
 {"inputs": [{"name": "CI live", "url": "rtmp://mvsrc:1935/live/$KEY",
              "out": {"type": "omt", "name": "CI CH1", "format": "1080i50"}},
             {"name": "CI refused", "url": "rtmp://mvsrc:1936/live/$KEY",
              "out": {"type": "omt", "name": "CI CH2"}},
-            {"name": "Three", "url": ""}, {"name": "Four", "url": ""}],
+            {"name": "Sync", "url": "rtmp://mvsync:1935/live/sync",
+             "out": {"type": "omt", "name": "CI SYNC", "format": "source"}},
+            {"name": "Four", "url": ""}],
  "clock_timezone": "Europe/Berlin"}
 EOF
 chmod -R a+rwX "$CFG"
@@ -143,6 +152,34 @@ if [ -n "$a2" ]; then
   echo "    CH2: $r2"
   echo "$r2" | python3 -c 'import sys,json; r=json.load(sys.stdin); sys.exit(0 if r["video_fps"]>=3 and r["audio"]>0 else 1)'     && pass "OMT output of a dead feed sends the slate + silence" || fail "OMT slate: $r2"
 else fail "no OMT address for CI CH2"; fi
+
+# A/V sync through a real OMT receiver: flash and tone must arrive with the same timestamp
+a3=""
+for i in $(seq 1 20); do a3=$(omt_addr 2); [ -n "$a3" ] && break; sleep 1; done
+if [ -n "$a3" ]; then
+  r3s=$(docker exec -i mvapp-$$ python3 - "$a3" 9 sync < "$(dirname "$0")/omt_recv.py" || true)
+  echo "    sync: $r3s"
+  echo "$r3s" | python3 -c 'import sys,json; o=json.load(sys.stdin)["offsets_ms"]; sys.exit(0 if len(o)>=3 and all(abs(x)<=20 for x in o) else 1)' \
+    && pass "OMT A/V sync: flash and tone within 20 ms" || fail "OMT A/V sync: $r3s"
+  # bandwidth per OMT quality (set through the settings API like the web UI does)
+  bws=""
+  for q in low medium high; do
+    curl -s -b "$JAR" "$BASE/api/config" | python3 -c '
+import sys, json
+c = json.load(sys.stdin)
+ins = [{"name": i["name"], "url": i["url"], "buffer_ms": i["buffer_ms"], "out": i["out"]} for i in c["inputs"]]
+ins[2]["out"]["quality"] = sys.argv[1]
+print(json.dumps({"inputs": ins}))' "$q" > "$CFG/q.json"
+    curl -s -b "$JAR" -H 'X-MV: 1' -H 'Content-Type: application/json' -X POST --data @"$CFG/q.json" "$BASE/api/config" >/dev/null
+    sleep 2
+    a3=$(omt_addr 2)
+    rb=$(docker exec -i mvapp-$$ python3 - "$a3" 4 bw < "$(dirname "$0")/omt_recv.py" || true)
+    mb=$(echo "$rb" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("mbps",0))' 2>/dev/null || echo 0)
+    bws="$bws $q=${mb}Mbit/s"
+  done
+  echo "    OMT bandwidth at 1280x720p25 test pattern:$bws"
+  echo "$bws" | grep -qE "low=[1-9]" && pass "OMT quality setting applied (bandwidth:$bws)" || fail "OMT quality / bandwidth:$bws"
+else fail "no OMT address for the sync channel"; fi
 
 # monitoring: health URLs for Uptime Kuma, event history, log file
 h1=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health")

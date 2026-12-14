@@ -152,7 +152,7 @@ DEFAULT_CONFIG = {
     ],
 }
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 ALLOWED_SCHEMES = ("rtmp://", "rtmps://", "rtmpt://", "rtmpe://", "srt://", "http://",
                    "https://", "rtsp://", "rtsps://", "udp://", "rtp://", "tcp://")
@@ -647,6 +647,11 @@ class Input:
                 self._lv.append((self.audio_t, ch, v))
                 continue
             if "Parsed_ametadata" in line:      # "frame:N pts:..." headers
+                continue
+            if "Parsed_showinfo" in line:       # ingest output: one line per frame
+                m = SHOWINFO_RE.search(line)
+                if m:
+                    self.chan.on_frame_pts(float(m.group(1)))
                 continue
             if line.startswith("Output #"):
                 in_output = True          # ignore our own output streams
@@ -1663,11 +1668,14 @@ def fps_ratio(fps):
     return int(round(fps * 1000)), 1000
 
 
+SHOWINFO_RE = re.compile(r"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:(-?[0-9.]+(?:e[-+]?[0-9]+)?)")
+
+
 def chan_vf(preset):
     """ffmpeg filters for a channel output: nothing but the pixel format for 'source',
     else deinterlace (only interlaced input) -> scale/pad -> frame rate -> interlace."""
     if preset is None:
-        return "format=uyvy422"
+        return "showinfo=checksum=0,format=uyvy422"
     w, h, inter, fps = preset
     n, d = fps_ratio(fps * 2 if inter else fps)
     vf = (f"yadif=mode=send_field:deint=interlaced,"
@@ -1675,7 +1683,8 @@ def chan_vf(preset):
           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={n}/{d}")
     if inter:
         vf += ",interlace=scan=tff:lowpass=complex"
-    return vf + ",format=uyvy422"
+    # showinfo logs every output frame's timestamp, which pairs it with the right audio
+    return vf + ",showinfo=checksum=0,format=uyvy422"
 
 
 # largest buffer the settings allow (multiview and ingest output). Memory: a second of buffer
@@ -1684,7 +1693,7 @@ MAX_BUFFER_MS = 3000
 
 
 def normalize_out(o, idx):
-    """Validate one channel's output settings -> {type, name, format, buffer_ms}."""
+    """Validate one channel's output settings -> {type, name, format, buffer_ms, quality}."""
     o = o if isinstance(o, dict) else {}
     t = str(o.get("type") or "off").strip().lower()
     if t not in ("off", "ndi", "omt"):
@@ -1699,7 +1708,10 @@ def normalize_out(o, idx):
         buf = max(0, min(MAX_BUFFER_MS, int(o.get("buffer_ms", 300))))
     except (TypeError, ValueError):
         buf = 300
-    return {"type": t, "name": name, "format": fmt, "buffer_ms": buf}
+    q = str(o.get("quality") or "default").strip().lower()
+    if q not in OMTSink.QUALITY:
+        raise ValueError(f"Channel {idx + 1}: OMT quality must be default, low, medium or high")
+    return {"type": t, "name": name, "format": fmt, "buffer_ms": buf, "quality": q}
 
 
 class ChanNDI:
@@ -1748,9 +1760,9 @@ class ChanNDI:
 
 
 class ChanOMT:
-    def __init__(self, gcfg, name):
+    def __init__(self, gcfg, name, quality=None):
         self.lib = omt_lib(gcfg)
-        q = OMTSink.QUALITY.get(str(gcfg.get("omt_quality", "default")).lower(), 0)
+        q = OMTSink.QUALITY.get(str(quality or gcfg.get("omt_quality", "default")).lower(), 0)
         self.inst, self.port = omt_send_create(self.lib, name, q)
         if not self.inst:
             raise RuntimeError("omt_send_create failed")
@@ -2033,9 +2045,13 @@ class ChannelOutput:
     def __init__(self, inp, out):
         self.inp, self.app = inp, inp.app
         self.cv = threading.Condition()
-        self.q = deque()                  # (UYVY frame, audio samples x channels or None)
-        self.apend = []                   # audio received since the last video frame
+        self.q = deque()                  # (frame number, UYVY frame)
+        # A/V pairing by media time: ffmpeg logs each frame's timestamp (showinfo) and sends
+        # gap-free audio starting at time 0, so frame n gets exactly the samples of its time.
+        self._att = 0                     # ffmpeg attempt; older readers stop adding data
+        self._reset_sync()
         self.type, self.name, self.format, self.preset, self.buffer_s = "off", "", "source", None, 0.3
+        self.quality = "default"
         self.sink, self.sink_key, self.address, self.port = None, None, "", 0
         self.error = ""
         self.conns = None
@@ -2068,7 +2084,7 @@ class ChannelOutput:
 
     def config(self):
         return {"type": self.type, "name": self.name, "format": self.format,
-                "buffer_ms": int(round(self.buffer_s * 1000))}
+                "buffer_ms": int(round(self.buffer_s * 1000)), "quality": self.quality}
 
     def configure(self, o):
         """Apply normalised settings. -> True if the channel's ffmpeg has to restart."""
@@ -2076,6 +2092,7 @@ class ChannelOutput:
         self.type, self.name, self.format = o["type"], o["name"], o["format"]
         self.preset = parse_format(self.format)
         self.buffer_s = o["buffer_ms"] / 1000.0
+        self.quality = o.get("quality") or "default"     # a change recreates the source
         with self.cv:
             self.cv.notify_all()
         return was != self.enabled or (self.enabled and old_fmt != self.format)
@@ -2088,17 +2105,25 @@ class ChannelOutput:
             self.mapped_audio = False
             return []
         self.vfmt, self.achan = None, 0
+        with self.cv:
+            self._att += 1                    # readers of an older attempt stop adding data
+            self._reset_sync()
         lv = self._listen()
         vport = lv.getsockname()[1]
+        # passthrough: every filtered frame exactly once (no duplicates), so the frames on the
+        # socket match the timestamps logged by showinfo one to one
         args = ["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", chan_vf(self.preset),
-                "-f", "rawvideo", "-pix_fmt", "uyvy422", f"tcp://127.0.0.1:{vport}"]
+                "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "uyvy422", f"tcp://127.0.0.1:{vport}"]
         threading.Thread(target=self._video_reader, args=(lv,), daemon=True).start()
         aport = None
         self.mapped_audio = not self.no_audio
         if self.mapped_audio:
             la = self._listen()
             aport = la.getsockname()[1]
-            args += ["-map", "0:a:0?", "-vn", "-sn", "-dn", "-c:a", "pcm_f32le",
+            # aresample: fill gaps / trim overlaps so sample number = time since 0, the same
+            # clock as the video timestamps
+            args += ["-map", "0:a:0?", "-vn", "-sn", "-dn",
+                     "-af", "aresample=async=1:min_hard_comp=0.02:first_pts=0", "-c:a", "pcm_f32le",
                      "-ar", str(self.SR), "-f", "f32le", f"tcp://127.0.0.1:{aport}"]
             threading.Thread(target=self._audio_reader, args=(la,), daemon=True).start()
         self.ports = (vport, aport)
@@ -2195,6 +2220,7 @@ class ChannelOutput:
             ch = self.achan = self.achan or 2
             step = ch * 4
             pend = b""
+            att = self._att
             while True:
                 data = conn.recv(262144)
                 if not data:
@@ -2205,9 +2231,13 @@ class ChannelOutput:
                     a = np.frombuffer(pend[:n], np.float32).reshape(-1, ch)
                     pend = pend[n:]
                     with self.cv:
-                        self.apend.append(a)
-                        if len(self.apend) > 500:  # video stopped: don't pile up
-                            del self.apend[:250]
+                        if att != self._att:
+                            return
+                        self._aq.append(a)
+                        self._aend += len(a)
+                        self._alast = time.monotonic()
+                        while self._aend - self._abase > 10 * self.SR and len(self._aq) > 1:
+                            self._abase += len(self._aq.popleft())     # no video: cap at 10 s
         except OSError:
             pass
         finally:
@@ -2218,9 +2248,8 @@ class ChannelOutput:
         fps = self.vfmt[3] if self.vfmt else 50.0
         cap = int(fps * max(0.5, 2 * self.buffer_s)) + 5
         with self.cv:
-            a, self.apend = self.apend, []
-            audio = (np.concatenate(a) if len(a) > 1 else a[0]) if a else None
-            self.q.append((frame, audio))
+            self.q.append((self._vn, frame))
+            self._vn += 1
             while len(self.q) > cap:
                 self.q.popleft()
                 self.dropped += 1
@@ -2231,12 +2260,13 @@ class ChannelOutput:
 
     # -- sending ---------------------------------------------------------------
     def _open_sink(self, key):
-        kind, name = key
+        kind, name, quality = key
         gcfg = self.app.cfg["output"]
-        self.sink = ChanNDI(gcfg, name) if kind == "ndi" else ChanOMT(gcfg, name)
+        self.sink = ChanNDI(gcfg, name) if kind == "ndi" else ChanOMT(gcfg, name, quality)
         self.sink_key, self.address, self.port, self.error = key, self.sink.address, self.sink.port, ""
-        log.info("[%d] %s source %r created %s%s", self.inp.idx + 1, kind.upper(), name, self.address,
-                 f", port {self.port}" if self.port else "")
+        log.info("[%d] %s source %r created %s%s%s", self.inp.idx + 1, kind.upper(), name, self.address,
+                 f", port {self.port}" if self.port else "",
+                 f", quality {quality}" if kind == "omt" else "")
 
     def _close_sink(self):
         s, self.sink, self.sink_key, self.conns = self.sink, None, None, None
@@ -2249,8 +2279,48 @@ class ChannelOutput:
     def _reset_live(self):
         with self.cv:
             self.q.clear()
-            self.apend = []
             self._prebuf, self._pb_t = True, None
+
+    def _reset_sync(self):
+        self._vn = 0                      # frames received this attempt
+        self._pts = deque()               # timestamps (s) of frames _pts0, _pts0+1, ...
+        self._pts0 = 0
+        self._aq = deque()                # received audio blocks (samples x channels)
+        self._abase = 0                   # sample number of the first sample in _aq
+        self._aend = 0                    # sample number after the last received sample
+        self._acur = None                 # next sample to send
+        self._alast = 0.0                 # when audio last arrived
+        self._await = 0.0                 # since when the head frame waits for its audio
+        self._last_pts = None
+
+    def on_frame_pts(self, t):
+        """Timestamp of the next output frame, from ffmpeg's showinfo log line."""
+        with self.cv:
+            self._pts.append(t)
+            if len(self._pts) > 2000:         # frames not coming: don't pile up
+                self._pts.popleft()
+                self._pts0 += 1
+
+    def _frame_pts(self, k):
+        i = k - self._pts0
+        return self._pts[i] if 0 <= i < len(self._pts) else None
+
+    def _take_audio(self, start, end):
+        """Samples [start, end) from the received audio (silence where there is none)."""
+        ch = self.achan or 2
+        out = np.zeros((max(0, end - start), ch), np.float32)
+        aq, pos = self._aq, self._abase
+        for blk in aq:
+            n = len(blk)
+            a, b = max(start, pos), min(end, pos + n)
+            if a < b and blk.shape[1] == ch:
+                out[a - start:b - start] = blk[a - pos:b - pos]
+            pos += n
+            if pos >= end:
+                break
+        while aq and self._abase + len(aq[0]) <= end:      # done with these samples
+            self._abase += len(aq.popleft())
+        return out
 
     def _sender(self):
         next_t = slate_next = conn_t = retry_at = 0.0
@@ -2265,7 +2335,7 @@ class ChannelOutput:
                     self.cv.wait(0.5)
                 continue
             now = time.monotonic()
-            key = (self.type, self.source_name())
+            key = (self.type, self.source_name(), self.quality if self.type == "omt" else "")
             if self.sink_key != key:
                 self._close_sink()
                 if now < retry_at:
@@ -2337,7 +2407,11 @@ class ChannelOutput:
                 self._prebuf, self._pb_t = True, None
                 self.underruns += 1
                 return next_t
-            frame, audio = q.popleft()
+            if not self._head_ready(q[0][0], fps, now):
+                self.cv.wait(0.005)
+                return next_t
+            k, frame = q.popleft()
+            audio = self._audio_for(k, fps)
             depth = len(q)
         dt = 1.0 / fps
         self._depth += (depth - self._depth) * min(1.0, dt / 3.0)
@@ -2347,6 +2421,42 @@ class ChannelOutput:
             next_t = now
         self._send(frame, audio, self.vfmt)
         return next_t
+
+    def _head_ready(self, k, fps, now):
+        """Frame k may go out once its timestamp and its audio are here. Waits at most
+        0.5 s for them (then: estimated time / silence), so a feed whose audio stops can't
+        hold up the picture."""
+        t = self._frame_pts(k)
+        ready = t is not None
+        if ready and self.mapped_audio and now - self._alast < 1.0:
+            ready = self._aend >= int(round((t + 1.0 / fps) * self.SR))
+        if ready:
+            self._await = 0.0
+            return True
+        if not self._await:
+            self._await = now
+        return now - self._await > 0.5
+
+    def _audio_for(self, k, fps):
+        """The audio that belongs to frame k (samples x channels), or None without audio."""
+        t = self._frame_pts(k)
+        if t is None:                                 # no timestamp: assume the next one
+            t = (self._last_pts + 1.0 / fps) if self._last_pts is not None else 0.0
+        self._last_pts = t
+        while self._pts and self._pts0 <= k:         # forget timestamps of sent frames
+            self._pts.popleft()
+            self._pts0 += 1
+        if not (self.mapped_audio and self.achan):
+            return None
+        want = int(round(t * self.SR))
+        end = int(round((t + 1.0 / fps) * self.SR))
+        # continue seamlessly from the last frame unless the timeline jumped (dropped frames,
+        # timestamp reset): then resync to this frame's time
+        start = self._acur if (self._acur is not None and abs(self._acur - want) < self.SR // 25) else want
+        if end <= start:
+            end = start + 1
+        self._acur = end
+        return self._take_audio(start, end)
 
     def _ts(self):
         return int((time.monotonic() - self._t0) * 10_000_000)   # 100 ns units
@@ -2424,6 +2534,7 @@ class ChannelOutput:
             rate = v[3] * 2 if v[2] else v[3]
             video = f"{v[0]}x{v[1]}{'i' if v[2] else 'p'}{round(rate, 2):g}"
         return {"type": self.type, "name": self.source_name(), "address": self.address, "port": self.port,
+                "quality": self.quality if self.type == "omt" else None,
                 "format": self.format, "running": self.sink is not None, "error": self.error,
                 "receivers": self.conns, "live": self.live, "video": video,
                 "audio_channels": (self.achan if self.mapped_audio else 0) if self.live else 0,
@@ -4247,7 +4358,8 @@ async function loadConfig(){
    '<div class="note">More buffer rides out network hiccups but adds delay (also to the sound). 0 = no buffer.</div>'+
    '<label>Send this channel on to the network (ingest)</label>'+
    '<div class="outrow"><select class="in otype"><option value="off">Off</option><option value="omt">OMT</option><option value="ndi">NDI</option></select>'+
-   '<select class="in ofmt" title="Picture format"></select></div>'+
+   '<select class="in ofmt" title="Picture format"></select>'+
+   '<select class="in oq" title="OMT quality (Auto = the receiver decides). Lower = less bandwidth"><option value="default">Auto</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select></div>'+
    '<input class="in oname" maxlength="60" spellcheck="false">'+
    '<div class="obufw"><label class="bufl">Ingest output buffer <b class="obufv"></b></label>'+
    '<input class="obuf" type="range" min="0" step="50"></div><div class="note ostat"></div>';
@@ -4264,7 +4376,8 @@ async function loadConfig(){
   const bshow=()=>{bv.textContent=bs.value+' ms';ov.textContent=os.value+' ms'};
   bs.oninput=os.oninput=bshow; bshow();
   c.bufnow=d.querySelector('.bufnow');
-  const sync=()=>{const off=ot.value==='off';of.hidden=off;on.hidden=off;ow.hidden=off;c.ostat.hidden=off};
+  const oq=d.querySelector('.oq'); oq.value=i.out.quality||'default';
+  const sync=()=>{const off=ot.value==='off';of.hidden=off;on.hidden=off;ow.hidden=off;c.ostat.hidden=off;oq.hidden=ot.value!=='omt'};
   ot.onchange=sync; sync();
   u.oninput=()=>{c.saved=u.value.trim()===i.url;cardState(k+1,c.state)};
   // don't let the buttons steal focus from the field (closes the keyboard and scrolls on iOS)
@@ -4315,7 +4428,7 @@ $('cfg').onsubmit=async e=>{
  e.preventDefault();
  const inputs=[...$('chans').children].map(d=>({name:d.querySelector('.nm').value,url:d.querySelector('.url').value,
   buffer_ms:+d.querySelector('.buf').value,
-  out:{type:d.querySelector('.otype').value,format:d.querySelector('.ofmt').value,name:d.querySelector('.oname').value,buffer_ms:+d.querySelector('.obuf').value}}));
+  out:{type:d.querySelector('.otype').value,format:d.querySelector('.ofmt').value,name:d.querySelector('.oname').value,buffer_ms:+d.querySelector('.obuf').value,quality:d.querySelector('.oq').value}}));
  const pv=$('pout').value;
  const output={enabled:pv!=='off',type:pv!=='off'?pv:((lastCfg&&lastCfg.output.type)||'omt'),name:$('pname').value};
  const alerts={webhook_url:$('hook').value,after_s:+$('after').value||30};
