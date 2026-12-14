@@ -24,7 +24,15 @@
     "webhook_url": "",
     "after_s": 30,
     "on_recovery": true,
-    "on_start": true
+    "on_start": true,
+    "on_output": true,
+    "on_stall": true,
+    "channels": [
+      {"down": true, "live": false},
+      {"down": true, "live": false},
+      {"down": true, "live": false},
+      {"down": true, "live": false}
+    ]
   },
   "input_args": [],
   "connect_timeout": 15,

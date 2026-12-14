@@ -77,7 +77,10 @@ move the mouse or tap:
 channel plays at a time: pressing another channel's speaker switches over and the first one
 goes quiet. Press the same speaker again (or **M**) to mute. It's per device, so everybody
 listens to what they want. The sound is AAC at 128 kbit/s (`"audio_monitor_kbps"`), kept in
-sync with the picture (delayed by the same jitter buffer). The server only encodes a channel
+sync with the picture: every tile frame carries its timestamp and the server sends exactly the
+sound of the frame on screen (`"audio_monitor_lead_ms"`, default 150, is how far ahead it sends
+it to cover the browser's audio buffer; measured within ±50 ms in Chrome). For a multichannel
+feed you hear channels 1–2 as they are, not a downmix of all channels. The server only encodes a channel
 while someone listens to it, one encoder per channel shared by all its listeners (a few % of
 one CPU core). Current browsers decode it themselves with exact timing; older ones fall back
 to their built-in player, which runs about a second behind the picture. A dimmed speaker means
@@ -503,10 +506,22 @@ Docker's healthcheck. In Uptime Kuma add an *HTTP(s)* monitor with the URL and a
 **Alerts to a chat.** Put a webhook URL in ⚙ settings → *Alerts* (or `MV_ALERT_WEBHOOK`) and
 press **Test**. Slack (incoming webhook), Discord (channel webhook) and Microsoft Teams (the
 *Post to a channel when a webhook request is received* workflow) are recognised by their URL.
-Anything else gets `{"text": ..., "content": ...}`. You get a message when a channel has had
-no signal for the set time (default 30 s), when it's back, when an output fails, when the
-picture stalls, and when the program starts (so a crash + restart is noticed). At most 20 per
-minute. Short drops that recover within the alert time only show up in the event history.
+Anything else gets `{"text": ..., "content": ...}`. At most 20 per minute.
+
+Under *Send alerts for* you choose what is sent:
+
+| Switch | Default | Message |
+|--------|---------|---------|
+| Program started (or crashed) | on | the program started / the previous run ended unexpectedly |
+| Back to normal after an alert | on | a channel or the picture is fine again after a problem alert |
+| OMT / NDI output failures | on | a channel output or the multiview output failed |
+| Multiview picture stalled | on | no new picture for 10 s |
+| per channel: *Signal lost* | on | the channel has had no signal for the alert time (default 30 s) |
+| per channel: *Stream started* | off | the channel went live after being down at least the alert time (e.g. the encoder was started) |
+
+Short drops that recover within the alert time only show up in the event history. In
+config.json: `"alerts": {"on_start", "on_recovery", "on_output", "on_stall": true/false,
+"channels": [{"down": true, "live": false}, ...]}` (one entry per channel).
 
 ## Tuning
 

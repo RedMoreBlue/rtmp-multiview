@@ -199,6 +199,13 @@ ev=$(curl -s -b "$JAR" "$BASE/api/events")
 echo "$ev" | python3 -c 'import sys,json; t=[e["text"] for e in json.load(sys.stdin)["events"]]; sys.exit(0 if any(x.startswith("Started") for x in t) and any("CI live" in x and "live" in x for x in t) else 1)' \
   && pass "event history: start + channel live" || fail "events: $ev"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/events")" = 401 ] && pass "events need login" || fail "events open without login"
+# alert switches: saved per channel, kept when a later save leaves them out
+curl -s -b "$JAR" -H 'X-MV: 1' -H 'Content-Type: application/json' -X POST \
+  --data '{"alerts": {"webhook_url": "", "after_s": 30, "on_stall": false, "channels": [{"down": false, "live": true}, {}, {}, {"live": true}]}}' "$BASE/api/config" >/dev/null
+curl -s -b "$JAR" -H 'X-MV: 1' -H 'Content-Type: application/json' -X POST \
+  --data '{"alerts": {"webhook_url": "", "after_s": 45}}' "$BASE/api/config" >/dev/null
+al=$(curl -s -b "$JAR" "$BASE/api/config" | python3 -c 'import sys,json; a=json.load(sys.stdin)["alerts"]; print(a["after_s"], a["on_stall"], a["on_start"], [(c["down"], c["live"]) for c in a["channels"]])' 2>/dev/null || echo "?")
+[ "$al" = "45 False True [(False, True), (True, False), (True, False), (True, True)]" ] && pass "alert switches saved per channel and kept" || fail "alert switches: $al"
 docker exec mvapp-$$ sh -c 'test -s /config/logs/multiview.log && test -s /config/logs/events.jsonl' \
   && pass "log file + event file in /config/logs" || fail "no log files in /config/logs"
 docker exec mvapp-$$ grep -q "$KEY" /config/logs/multiview.log && fail "stream key in log file" || pass "stream key not in log file"

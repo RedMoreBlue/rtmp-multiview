@@ -142,7 +142,10 @@ DEFAULT_CONFIG = {
     "log_keep": 5,
     # Alerts to a chat webhook (Slack, Discord, Teams workflow, ...): a channel without signal
     # for after_s seconds, its recovery, output failures, a stalled picture, (re)starts.
-    "alerts": {"webhook_url": "", "after_s": 30, "on_recovery": True, "on_start": True},
+    # channels: per channel {"down": alert on lost signal (default on), "live": alert when the
+    # stream starts after being down at least after_s (default off)}
+    "alerts": {"webhook_url": "", "after_s": 30, "on_recovery": True, "on_start": True,
+               "on_output": True, "on_stall": True, "channels": []},
     "font": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "inputs": [
         {"name": "Channel 1", "url": ""},
@@ -335,7 +338,17 @@ class Input:
         self.state = STATE_UNSET if not self.url else STATE_CONNECTING
         self.cfg_in = cfg
         self.frame = None            # UYVY tile currently shown (np array)
-        self.q = deque()             # jitter buffer of received tiles
+        self.q = deque()             # jitter buffer of received tiles: (tile, frame number)
+        # media time of the tile on screen, from ffmpeg's showinfo@mvtile log line per frame;
+        # the browser audio monitor follows it
+        self._plock = threading.Lock()
+        self._vk = 0                 # tiles received this attempt
+        self._tpts = deque()         # timestamps of tiles _tpts0, _tpts0+1, ...
+        self._tpts0 = 0
+        self.shown_pts = None
+        self.shown_t = 0.0
+        self.src_ach = 0             # audio channels of the source (from ffmpeg's stream info)
+        self._ach_url = ""
         self.src_fps = 0.0           # nominal source frame rate from the stream info
         self._prebuffering = True
         self._acc = 0.5
@@ -443,6 +456,9 @@ class Input:
     def _reset_buffer(self):
         self.q.clear()
         self.frame = None
+        with self._plock:
+            self._vk, self._tpts0, self.shown_pts = 0, 0, None
+            self._tpts.clear()
         self._prebuffering = True
         self._acc = 0.5
         self._depth = 0.0
@@ -456,12 +472,50 @@ class Input:
         self._arr.append(t)
         if self._prebuffering and self._pb_t is None:
             self._pb_t = t
+        item = (tile, self._vk)
+        self._vk += 1
         if self.buffer_s() > 0:
-            self.q.append(tile)
+            self.q.append(item)
             if len(self.q) > 600:               # safety cap (~12 s at 50 fps)
                 self.q.popleft()
         else:
-            self.frame = tile
+            self._show(item)
+
+    def on_tile_pts(self, t):
+        with self._plock:
+            self._tpts.append(t)
+            if len(self._tpts) > 1200:
+                self._tpts.popleft()
+                self._tpts0 += 1
+
+    def _show(self, item):
+        """Put a tile on screen and note its media time."""
+        self.frame, k = item
+        now = time.monotonic()
+        with self._plock:
+            i = k - self._tpts0
+            if 0 <= i < len(self._tpts):
+                t = self._tpts[i]
+            elif self.shown_pts is not None:
+                t = self.shown_pts + 1.0 / (self.src_fps or 25.0)
+            else:
+                t = None
+            while self._tpts and self._tpts0 < k:
+                self._tpts.popleft()
+                self._tpts0 += 1
+            self.shown_pts, self.shown_t = t, now
+
+    def media_pos(self):
+        """Media time (s, same clock as the monitor audio) of what the tile shows now, or
+        None. Runs on with the clock between frames: up to 1 s while the buffer plays out
+        normally (the compositor may take frames only a few times a second), otherwise up to
+        1.5 frame durations (picture held: refilling, or no buffer and no new frame)."""
+        with self._plock:
+            if self.shown_pts is None or self.state != STATE_LIVE:
+                return None
+            fd = 1.0 / (self.src_fps or 25.0)
+            cap = 1.0 if (not self._prebuffering and self.q) else 1.5 * fd
+            return self.shown_pts + min(time.monotonic() - self.shown_t, cap)
 
     def play_fps(self):
         """Rate to play the buffer out at: the stream's nominal fps, unless the frames really
@@ -525,7 +579,7 @@ class Input:
                 self._pb_t = None
                 self.underruns += 1
                 break
-            self.frame = q.popleft()
+            self._show(q.popleft())
         self.delay_s = len(q) / fps
         return self.frame
 
@@ -537,7 +591,7 @@ class Input:
         log.info("[%d] buffer %d -> %d ms", self.idx + 1, int(old * 1000), int(new * 1000))
         if new <= 0:
             if self.q:
-                self.frame = self.q[-1]
+                self._show(self.q[-1])
             self.q.clear()
             return
         fps = self.play_fps()
@@ -549,7 +603,7 @@ class Input:
             self._pb_t = now - len(self.q) / fps if self.q else None
         else:
             while len(self.q) > target:
-                self.frame = self.q.popleft()
+                self._show(self.q.popleft())
             self._depth = float(len(self.q))
 
     def meter_channels(self):
@@ -611,7 +665,8 @@ class Input:
     def _cmd(self):
         L, cfg = self.app.layout, self.app.cfg
         vf = (f"scale={L.vid_w}:{L.vid_h}:force_original_aspect_ratio=decrease:flags=bilinear,"
-              f"format=yuv420p,pad={L.vid_w}:{L.vid_h}:(ow-iw)/2:(oh-ih)/2,format=uyvy422")
+              f"format=yuv420p,pad={L.vid_w}:{L.vid_h}:(ow-iw)/2:(oh-ih)/2,format=uyvy422,"
+              "showinfo@mvtile=checksum=0")
         hw = str(cfg.get("hwaccel") or "").strip()
         # Few threads per input: ffmpeg's default (one per CPU core, for decoder AND filters)
         # costs 3-4x more CPU in thread overhead than it saves for a 1080p50 tile.
@@ -626,7 +681,8 @@ class Input:
                + ["-i", self.url,
                   # output 1: scaled video as raw UYVY on stdout
                   "-map", "0:v:0", "-an", "-sn", "-dn",
-                  "-vf", vf, "-f", "rawvideo", "-pix_fmt", "uyvy422", "pipe:1"])
+                  "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "uyvy422",
+                  "pipe:1"])
         if cfg.get("audio_meters", True):
             # output 2: peak levels of embedded channels 1-2 (or of every channel, up to 8),
             # printed to stderr. The video is stream-copied into the null muxer as well, so this
@@ -639,7 +695,8 @@ class Input:
                            for c in range(1, n + 1)))
             cmd += ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", "-af", af, "-f", "null", "-"]
         # output 3: small PCM copy of the audio for listening in the browser
-        cmd += self.monitor.ffmpeg_args(bool(cfg.get("audio_monitor", True)))
+        cmd += self.monitor.ffmpeg_args(bool(cfg.get("audio_monitor", True)),
+                                        self.src_ach if self._ach_url == self.url else 0)
         # outputs 4/5 (ingest): full picture + all audio to local sockets for NDI/OMT
         return cmd + self.chan.ffmpeg_args()
 
@@ -664,6 +721,11 @@ class Input:
                 self._lv.append((self.audio_t, ch, v))
                 continue
             if "Parsed_ametadata" in line:      # "frame:N pts:..." headers
+                continue
+            if "showinfo@mvtile" in line:       # timestamp of each tile
+                m = SHOWINFO_RE.search(line)
+                if m:
+                    self.on_tile_pts(float(m.group(1)))
                 continue
             if "Parsed_showinfo" in line:       # ingest output: one line per frame
                 m = SHOWINFO_RE.search(line)
@@ -695,6 +757,15 @@ class Input:
                     hz = int(m.group(2))
                     self.has_audio = True
                     self.audio_info = f"{m.group(1)} {hz / 1000:g}k {m.group(3).strip()}"
+                    n = layout_channels(m.group(3)) or 2
+                    known = self.src_ach if self._ach_url == self.url else 0
+                    self.src_ach, self._ach_url = n, self.url
+                    if self.monitor.mapped and (n > 2) != (known > 2):
+                        # listening takes channels 1-2 of a multichannel feed (not a downmix
+                        # of all of them): needs the channel count, so start over once
+                        log.info("[%d] %d audio channels: restarting once to listen to 1-2",
+                                 self.idx + 1, n)
+                        self.restart_attempt()
             low = line.lower()
             if any(k in low for k in ERROR_HINTS):
                 self._lines.append(line[-200:])
@@ -1835,7 +1906,13 @@ class AudioMonitor:
         self.no_audio = False
         self.mapped = False
         self.cv = threading.Condition()
-        self.subs = []                    # one deque of (arrival time, bytes) per listener
+        # PCM by media time: ffmpeg sends gap-free audio from time 0 (same clock as the tile
+        # timestamps); sample number n = n / SR seconds
+        self._att = 0
+        self._fifo = deque()              # int16 arrays (samples x 2): the last MAX_Q_S seconds
+        self._abase = 0                   # sample number of the first sample in _fifo
+        self._aend = 0                    # sample number after the last received sample
+        self.pan12 = False
         self._lsock = None
         self.last_data = 0.0
         self.acv = threading.Condition()  # AAC side
@@ -1846,11 +1923,19 @@ class AudioMonitor:
     def available(self):
         return bool(self.mapped and self.inp.has_audio and self.inp.state == STATE_LIVE)
 
-    def ffmpeg_args(self, enabled):
+    def ffmpeg_args(self, enabled, nch=0):
         self.end_attempt()
         self.mapped = bool(enabled and not self.no_audio)
+        with self.cv:
+            self._att += 1
+            self._fifo.clear()
+            self._abase = self._aend = 0
         if not self.mapped:
             return []
+        # multichannel feed: listen to channels 1-2 as they are (not a downmix of all)
+        self.pan12 = nch > 2
+        af = ("pan=stereo|c0=c0|c1=c1," if self.pan12 else "") + \
+            "aresample=async=1:min_hard_comp=0.02:first_pts=0"
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.bind(("127.0.0.1", 0))
         s.listen(1)
@@ -1858,7 +1943,7 @@ class AudioMonitor:
         self._lsock = s
         threading.Thread(target=self._reader, args=(s,), daemon=True,
                          name=f"mon{self.inp.idx + 1}").start()
-        return ["-map", "0:a:0?", "-vn", "-sn", "-dn", "-ac", str(self.CH), "-ar", str(self.SR),
+        return ["-map", "0:a:0?", "-vn", "-sn", "-dn", "-af", af, "-ac", str(self.CH), "-ar", str(self.SR),
                 "-c:a", "pcm_s16le", "-f", "s16le", f"tcp://127.0.0.1:{s.getsockname()[1]}"]
 
     def end_attempt(self):
@@ -1879,36 +1964,52 @@ class AudioMonitor:
             except OSError:
                 return                    # attempt over
         conn.settimeout(None)
-        cap = int(self.MAX_Q_S * 25)
+        att = self._att
+        step = self.CH * 2
+        pend = b""
+        cap = int(self.MAX_Q_S * self.SR)
         try:
             while True:
                 data = conn.recv(16384)
                 if not data:
                     return
-                if self.subs:
-                    now = time.monotonic()
-                    with self.cv:
-                        self.last_data = now
-                        for q in self.subs:
-                            q.append((now, data))
-                            while len(q) > cap:
-                                q.popleft()
-                        self.cv.notify_all()
+                if pend:
+                    data = pend + data
+                n = len(data) // step
+                pend = data[n * step:]
+                if not n:
+                    continue
+                with self.cv:
+                    if att != self._att:
+                        return
+                    self.last_data = time.monotonic()
+                    self._fifo.append(np.frombuffer(data[:n * step], np.int16).reshape(n, self.CH))
+                    self._aend += n
+                    while self._fifo and self._aend - self._abase - len(self._fifo[0]) > cap:
+                        self._abase += len(self._fifo.popleft())
+                    if not self._fifo:
+                        self._abase = self._aend
+                    self.cv.notify_all()
         except OSError:
             pass
         finally:
             conn.close()
 
-    def subscribe(self):
-        q = deque()
-        with self.cv:
-            self.subs.append(q)
-        return q
-
-    def unsubscribe(self, q):
-        with self.cv:
-            if q in self.subs:
-                self.subs.remove(q)
+    def _take(self, start, end):
+        """Samples [start, end) as s16 bytes (silence where none were received)."""
+        out = np.zeros((max(0, end - start), self.CH), np.int16)
+        pos = self._abase
+        for blk in self._fifo:
+            n = len(blk)
+            a, b = max(start, pos), min(end, pos + n)
+            if a < b:
+                out[a - start:b - start] = blk[a - pos:b - pos]
+            pos += n
+            if pos >= end:
+                break
+        while self._fifo and self._abase + len(self._fifo[0]) <= start:
+            self._abase += len(self._fifo.popleft())
+        return out.tobytes()
 
     def listeners(self):
         return len(self.aac_subs)
@@ -1966,25 +2067,57 @@ class AudioMonitor:
                 log.warning("[%d] audio monitor encoder: %s", self.inp.idx + 1, line[:200])
 
     def _feed(self, proc):
-        """PCM (delayed like the picture) into the encoder, silence while there is none,
-        until nobody has listened for ENC_IDLE_S."""
-        q = self.subscribe()
-        silence = bytes(self.SR * self.CH * 2 // 10)               # 100 ms
+        """PCM into the encoder, following the picture: the sound of the media time the tile
+        shows now, sent `audio_monitor_lead_ms` ahead: in the browser the sound takes ~0.15 s
+        longer than the picture (AAC encoder + the player's fixed 0.15 s buffer, minus the
+        MJPEG picture's own delay; measured in Chrome). Silence while there is no picture to follow (not live, frozen)
+        or no sound, until nobody has listened for ENC_IDLE_S."""
+        try:
+            lead = max(0.0, min(2.0, float(self.inp.app.cfg.get("audio_monitor_lead_ms", 150)) / 1000))
+        except (TypeError, ValueError):
+            lead = 0.15
+        SR = self.SR
         idle = None
+        cur, att = None, None
+        last = time.monotonic()
+        owed = 0.0                                   # real time not yet covered by sound sent
         try:
             while proc.poll() is None and not self.inp.stopping:
+                now = time.monotonic()
                 if self.aac_subs:
                     idle = None
                 elif idle is None:
-                    idle = time.monotonic()
-                elif time.monotonic() - idle > self.ENC_IDLE_S:
+                    idle = now
+                elif now - idle > self.ENC_IDLE_S:
                     break
-                proc.stdin.write(self.next_chunk(q, 0.1) or silence)
-                proc.stdin.flush()
+                owed = min(owed + now - last, 0.5)
+                last = now
+                pos = self.inp.media_pos()
+                data = b""
+                with self.cv:
+                    if att != self._att:
+                        cur, att = None, self._att
+                    if pos is not None:
+                        want = int(round((pos + lead) * SR))
+                        if cur is None or abs(want - cur) > SR // 2:     # start / jump: resync
+                            cur = max(0, want - SR // 20)
+                        want = min(want, self._aend)          # only sound that has arrived
+                        if want > cur:
+                            data = self._take(cur, want)
+                            cur = want
+                if data:
+                    owed = max(0.0, owed - len(data) / (2 * self.CH * SR))
+                elif owed >= 0.1:                    # nothing to follow: keep the sound going
+                    ns = int(owed * SR)
+                    data = bytes(ns * 2 * self.CH)
+                    owed -= ns / SR
+                if data:
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+                time.sleep(0.02)
         except (OSError, ValueError):
             pass
         finally:
-            self.unsubscribe(q)
             try:
                 proc.stdin.close()
             except OSError:
@@ -2027,27 +2160,6 @@ class AudioMonitor:
                         while len(q) > self.MAX_FRAMES:
                             q.popleft()
                     self.acv.notify_all()
-
-    def next_chunk(self, q, timeout):
-        """Audio that is due now (arrived at least the jitter-buffer delay ago), or b"" when
-        nothing came for `timeout` seconds (caller sends a little silence to keep going)."""
-        end = time.monotonic() + timeout
-        while True:
-            with self.cv:
-                while not q:
-                    left = end - time.monotonic()
-                    if left <= 0:
-                        return b""
-                    self.cv.wait(left)
-                delay = self.inp.delay_s
-                now = time.monotonic()
-                if q[0][0] + delay <= now:
-                    out = []
-                    while q and q[0][0] + delay <= now:
-                        out.append(q.popleft()[1])
-                    return b"".join(out)
-                wait = q[0][0] + delay - now
-            time.sleep(min(wait, 0.05))
 
 
 class ChannelOutput:
@@ -2835,6 +2947,16 @@ class Alerter:
                 time.sleep(5 * (attempt + 1))
 
 
+ALERT_FLAGS = ("on_start", "on_recovery", "on_output", "on_stall")
+
+
+def chan_alerts(acfg, i):
+    """Alert switches of channel i: {"down": bool, "live": bool}."""
+    chs = acfg.get("channels") if isinstance(acfg.get("channels"), list) else []
+    c = chs[i] if i < len(chs) and isinstance(chs[i], dict) else {}
+    return {"down": bool(c.get("down", True)), "live": bool(c.get("live", False))}
+
+
 class Watchdog:
     """Watches the channels, outputs and the compositor once a second and turns changes into
     events (web UI history + events.jsonl) and, when a webhook is set, alerts:
@@ -2863,10 +2985,12 @@ class Watchdog:
         if prev is not None and prev.get("kind") != "stop":
             e = self.events.add("error", "The previous run ended unexpectedly (crash, power loss or "
                                 "killed) - see multiview.log", kind="crash")
-            self.alert(e["text"])
+            if (self.app.cfg.get("alerts") or {}).get("on_start", True):
+                self.alert(e["text"])
         self.events.add("info", f"Started (version {VERSION})", kind="start")
         if (self.app.cfg.get("alerts") or {}).get("on_start", True):
             self.alert(f"Started (version {VERSION}) on {socket.gethostname()}")
+        self._t_start = time.monotonic()
         threading.Thread(target=self._run, name="watchdog", daemon=True).start()
 
     def stopped(self):
@@ -2890,7 +3014,9 @@ class Watchdog:
         now = time.monotonic()
         after, acfg = self.cfg()
         recovery = acfg.get("on_recovery", True)
+        on_output, on_stall = acfg.get("on_output", True), acfg.get("on_stall", True)
         for inp, st in zip(self.app.inputs, self.ch):
+            ca = chan_alerts(acfg, inp.idx)
             if not inp.url:
                 st.update(up=None, since=now, alerted=False)
                 continue
@@ -2905,23 +3031,31 @@ class Watchdog:
                 if up:
                     self.events.add("info", f"{self._label(inp)} live again (no signal for {dur})",
                                     inp.idx + 1, "live")
-                    if st["alerted"] and recovery:
+                    # "stream started": live after being down at least after_s (a short
+                    # reconnect or the program's own start doesn't count)
+                    if ca["live"] and now - st["since"] >= after:
+                        info = f" ({inp.info})" if inp.info else ""
+                        self.alert(f"▶️ {self._label(inp)} stream started{info}, was down {dur}")
+                    elif st.get("sent") and recovery:
                         self.alert(f"✅ {self._label(inp)} is live again (was down {dur})")
                 else:
                     why = inp.last_error or "no signal"
                     self.events.add("warn", f"{self._label(inp)} lost signal: {why}", inp.idx + 1, "down")
-                st.update(up=up, since=now, alerted=False)
+                st.update(up=up, since=now, alerted=False, sent=False)
             elif not up and not st["alerted"] and now - st["since"] >= after:
                 st["alerted"] = True
-                why = inp.last_error or "no signal"
-                self.alert(f"⚠️ {self._label(inp)} has no signal for {fmt_dur(now - st['since'])}: {why}")
+                st["sent"] = ca["down"]
+                if ca["down"]:
+                    why = inp.last_error or "no signal"
+                    self.alert(f"⚠️ {self._label(inp)} has no signal for {fmt_dur(now - st['since'])}: {why}")
             # ingest output errors
             err = inp.chan.error if inp.chan.enabled else ""
             if err != st["err"]:
                 if err:
                     self.events.add("error", f"{self._label(inp)} {inp.chan.type.upper()} output: {err}",
                                     inp.idx + 1, "output")
-                    self.alert(f"⚠️ {self._label(inp)} {inp.chan.type.upper()} output failed: {err}")
+                    if on_output:
+                        self.alert(f"⚠️ {self._label(inp)} {inp.chan.type.upper()} output failed: {err}")
                 elif st["err"]:
                     self.events.add("info", f"{self._label(inp)} output working again", inp.idx + 1, "output")
                 st["err"] = err
@@ -2932,11 +3066,12 @@ class Watchdog:
                 self.stall["alerted"] = True
                 self.events.add("error", f"Multiview picture stalled ({age:.0f} s without a new frame)",
                                 kind="stall")
-                self.alert(f"❌ Multiview picture stalled ({age:.0f} s without a new frame)")
+                if on_stall:
+                    self.alert(f"❌ Multiview picture stalled ({age:.0f} s without a new frame)")
         elif self.stall["alerted"]:
             self.stall["alerted"] = False
             self.events.add("info", "Multiview picture running again", kind="stall")
-            if recovery:
+            if recovery and on_stall:
                 self.alert("✅ Multiview picture running again")
         # program output
         o = self.app.output
@@ -2944,7 +3079,8 @@ class Watchdog:
         if perr != self.outs.get("program", ""):
             if perr:
                 self.events.add("error", f"Multiview {o.type.upper()} output: {perr}", kind="output")
-                self.alert(f"⚠️ Multiview {o.type.upper()} output failed: {perr}")
+                if on_output:
+                    self.alert(f"⚠️ Multiview {o.type.upper()} output failed: {perr}")
             else:
                 self.events.add("info", "Multiview output working again", kind="output")
             self.outs["program"] = perr
@@ -3339,9 +3475,16 @@ class App:
                 after_s = max(5, min(3600, int(alerts.get("after_s", 30))))
             except (TypeError, ValueError):
                 raise ValueError("Alert delay must be a number of seconds")
-            alerts = {**(self.cfg.get("alerts") or {}), "webhook_url": hook, "after_s": after_s,
-                      "on_recovery": bool(alerts.get("on_recovery", True)),
-                      "on_start": bool(alerts.get("on_start", True))}
+            cur = self.cfg.get("alerts") or {}
+            new = {**cur, "webhook_url": hook, "after_s": after_s}
+            for k in ALERT_FLAGS:                 # missing = keep the current setting
+                new[k] = bool(alerts.get(k, cur.get(k, True)))
+            chs = alerts.get("channels")
+            if isinstance(chs, list):
+                new["channels"] = [{"down": bool(c.get("down", True)), "live": bool(c.get("live", False))}
+                                   if isinstance(c, dict) else chan_alerts(cur, i)
+                                   for i, c in enumerate(chs[:4])]
+            alerts = new
         clean = []
         for i, item in enumerate(items[:4]):
             name = str(item.get("name", "")).strip()[:60]
@@ -3596,8 +3739,10 @@ class App:
             "output": {"enabled": bool(o.get("enabled")), "type": (o.get("type") or "omt").lower(),
                        "name": o.get("name")},
             "formats": FORMAT_PRESETS,
-            "alerts": {k: (self.cfg.get("alerts") or {}).get(k) for k in
-                       ("webhook_url", "after_s", "on_recovery", "on_start")},
+            "alerts": {"webhook_url": (self.cfg.get("alerts") or {}).get("webhook_url"),
+                       "after_s": (self.cfg.get("alerts") or {}).get("after_s"),
+                       **{k: (self.cfg.get("alerts") or {}).get(k, True) for k in ALERT_FLAGS},
+                       "channels": [chan_alerts(self.cfg.get("alerts") or {}, i.idx) for i in self.inputs]},
             "alert_status": {"last_error": self.watchdog.alerter.last_error,
                              "last_ok": self.watchdog.alerter.last_ok},
             "log_dir": self.log_dir,
@@ -4080,6 +4225,10 @@ select.in{font-family:inherit}
 .primary{background:#3b6ef5;color:#fff;font-weight:600;height:44px;padding:0 20px}
 .primary:hover{background:#4d7bf6}
 .note{color:var(--mut);font-size:12.5px}
+.chk{display:flex;align-items:center;gap:8px;margin:6px 0;color:var(--fg);font-size:14px}
+.chk input,.achgrid input{width:18px;height:18px;margin:0;accent-color:#3b82f6}
+.achgrid{display:grid;grid-template-columns:1fr auto auto;gap:8px 16px;align-items:center;margin:10px 0 6px;font-size:14px}
+.achgrid input{justify-self:center}
 .err{color:#ff6b6b}
 .actions{display:flex;align-items:center;gap:12px;margin:4px 0 14px}
 [hidden]{display:none!important}
@@ -4118,6 +4267,8 @@ select.in{font-family:inherit}
    <button class="btn" id="hookshow" type="button">Show</button><button class="btn" id="hooktest" type="button">Test</button></div>
    <label for="after">Alert when a channel has no signal for (seconds)</label>
    <input id="after" class="in" type="number" min="5" max="3600" step="5">
+   <label>Send alerts for</label><div id="achk"></div>
+   <div class="note">Stream started = live again after being down at least the time above (a short reconnect does not count).</div>
    <div class="note" id="hookmsg"></div></div>
   <div class="actions"><button class="btn primary" type="submit">Save &amp; apply</button><span id="msg" class="note"></span></div>
  </form>
@@ -4284,18 +4435,23 @@ function monitor(ch){
 let decOK=false;
 if('AudioDecoder' in window)AudioDecoder.isConfigSupported({codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2})
  .then(r=>{decOK=!!r.supported}).catch(()=>{});
+// Sync: the server sends each piece of sound a fixed time ahead of its picture, so the
+// player must hold a fixed buffer. The lowest level over the last 2 s (the part that is not
+// just network jitter) is steered to AQ: too much = drop a piece, too little = a tiny gap.
+const AQ=0.15;
 function play(chs,rate){
  const ctx=mon.ctx, n=chs[0].length; if(!n)return;
- const now=ctx.currentTime;
- // too far ahead (encoder start-up burst, clock drift): drop pieces until back at 0.3 s
- if(mon.next>now+0.5)mon.trim=true;
- if(mon.trim){if(mon.next>now+0.3)return;mon.trim=false}
+ const now=ctx.currentTime, d=n/rate;
+ if(mon.next<now+0.02){mon.next=now+AQ;mon.lv=[];mon.drop=0;mon.chk=now} // start, or ran dry
+ const lv=mon.lv; lv.push([now,mon.next-now]); while(lv.length&&now-lv[0][0]>2)lv.shift();
+ if(now-mon.chk>1){mon.chk=now; let mn=9; for(const x of lv)if(x[1]<mn)mn=x[1];
+  if(mn>AQ+0.03)mon.drop=mn-AQ; else if(mn<AQ-0.05)mon.next+=AQ-mn}
+ if(mon.drop>0){mon.drop-=d;return}
  const buf=ctx.createBuffer(chs.length,n,rate);
- chs.forEach((d,c)=>buf.copyToChannel(d,c));
- if(mon.next<now+0.03)mon.next=now+0.25; // start, or ran dry: build up a short buffer again
+ chs.forEach((x,c)=>buf.copyToChannel(x,c));
  const src=ctx.createBufferSource(); src.buffer=buf; src.connect(mon.gain);
  src.onended=()=>mon.srcs.delete(src); mon.srcs.add(src);
- src.start(mon.next); mon.next+=n/rate;
+ src.start(mon.next); mon.next+=d;
 }
 function playEl(ch){                     // fallback: the browser's own player
  const el=mon.el=new Audio(); el.src='audio?ch='+ch+'&t='+Date.now();
@@ -4394,7 +4550,7 @@ async function loadConfig(){
  $('caption').value=c.caption||''; $('tz').value=c.timezone||'';
  $('pout').value=c.output.enabled?c.output.type:'off'; $('pname').value=c.output.name||'';
  $('healthurl').value=location.origin+location.pathname.replace(/[^/]*$/,'')+'health';
- $('hook').value=c.alerts.webhook_url||''; $('after').value=c.alerts.after_s||30;
+ $('hook').value=c.alerts.webhook_url||''; $('after').value=c.alerts.after_s||30; alertBoxes(c);
  $('hookmsg').textContent=c.alert_status.last_error?'Last alert failed: '+c.alert_status.last_error:'';
  $('logdir').textContent=c.log_dir?'Log files: '+c.log_dir:''; loadEvents(true);
  const box=$('chans'); box.textContent=''; for(const k in cards)delete cards[k];
@@ -4477,6 +4633,25 @@ $('alogin').onclick=async()=>{
  $('apw').value='';
  if(r.ok){loadConfig()} else {const j=await r.json().catch(()=>({}));$('aerr').textContent=j.error||'Error'}
 };
+const AG=[['on_start','Program started (or crashed)'],['on_recovery','Back to normal after an alert'],['on_output','OMT / NDI output failures'],['on_stall','Multiview picture stalled']];
+function alertBoxes(c){
+ const b=$('achk'); b.textContent='';
+ AG.forEach(([k,t])=>{const l=document.createElement('label');l.className='chk';const x=document.createElement('input');
+  x.type='checkbox';x.dataset.k=k;x.checked=c.alerts[k]!==false;l.append(x,document.createTextNode(t));b.appendChild(l)});
+ const g=document.createElement('div'); g.className='achgrid';
+ g.innerHTML='<span></span><span class="note">Signal lost</span><span class="note">Stream started</span>';
+ c.inputs.forEach((i,k)=>{const ca=(c.alerts.channels||[])[k]||{};const n=document.createElement('span');
+  n.textContent='CH'+(k+1)+(i.name?' - '+i.name:''); g.appendChild(n);
+  [['down',ca.down!==false],['live',!!ca.live]].forEach(([f,v])=>{const x=document.createElement('input');
+   x.type='checkbox';x.dataset.ch=String(k);x.dataset.f=f;x.checked=v;x.title=f==='down'?'Signal lost':'Stream started';g.appendChild(x)})});
+ b.appendChild(g);
+}
+function alertValues(){
+ const b=$('achk'), a={};
+ b.querySelectorAll('input[data-k]').forEach(x=>{a[x.dataset.k]=x.checked});
+ const chs=[]; b.querySelectorAll('input[data-ch]').forEach(x=>{const k=+x.dataset.ch;chs[k]=chs[k]||{down:true,live:false};chs[k][x.dataset.f]=x.checked});
+ a.channels=chs; return a;
+}
 $('apw').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('alogin').click()}};
 $('cfg').onsubmit=async e=>{
  e.preventDefault();
@@ -4485,7 +4660,7 @@ $('cfg').onsubmit=async e=>{
   out:{type:d.querySelector('.otype').value,format:d.querySelector('.ofmt').value,name:d.querySelector('.oname').value,buffer_ms:+d.querySelector('.obuf').value,quality:d.querySelector('.oq').value}}));
  const pv=$('pout').value;
  const output={enabled:pv!=='off',type:pv!=='off'?pv:((lastCfg&&lastCfg.output.type)||'omt'),name:$('pname').value};
- const alerts={webhook_url:$('hook').value,after_s:+$('after').value||30};
+ const alerts={webhook_url:$('hook').value,after_s:+$('after').value||30,...alertValues()};
  const r=await fetch('api/config',{method:'POST',headers:H,body:JSON.stringify({inputs,caption:$('caption').value,timezone:$('tz').value,output,alerts})});
  const j=await r.json().catch(()=>({}));
  if(r.status===403){loadConfig();return}
