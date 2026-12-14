@@ -6,7 +6,7 @@
 #   ./install.sh --omt    + build libomt/libvmx from source for output.type "omt"
 #   ./install.sh --no-service     install only, don't enable the background service
 #
-# Everything is used from the browser: http://<this machine>:8080/
+# Everything is used from the browser: http://<this machine>:8585/
 #
 # Options can be combined. Re-running is safe: it updates the program and keeps
 # /etc/rtmp-multiview/config.json.
@@ -19,7 +19,7 @@ for a in "$@"; do
   case "$a" in
     --ndi) WITH_NDI=1 ;;
     --omt) WITH_OMT=1 ;;
-    --desktop|--autostart) echo "$a: the local window was removed in v1.3; open http://<host>:8080/ in a browser instead"; exit 1 ;;
+    --desktop|--autostart) echo "$a: the local window was removed in v1.3; open http://<host>:8585/ in a browser instead"; exit 1 ;;
     --no-service) WITH_SERVICE=0 ;;
     *) echo "unknown option: $a"; exit 1 ;;
   esac
@@ -116,7 +116,8 @@ echo
 if [[ $WITH_SERVICE -eq 1 ]]; then
   systemctl enable rtmp-multiview
   systemctl restart rtmp-multiview
-  echo "Done. Open http://$ip:8080/ to set the 4 stream URLs."
+  port=$(python3 -c 'import json; print(json.load(open("/etc/rtmp-multiview/config.json")).get("web", {}).get("port", 8585))' 2>/dev/null || echo 8585)
+  echo "Done. Open http://$ip:$port/ to set the 4 stream URLs."
   echo "Logs: journalctl -u rtmp-multiview -f"
 else
   systemctl disable --now rtmp-multiview 2>/dev/null || true

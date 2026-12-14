@@ -10,8 +10,8 @@ or **NDI**, and it can work as an **ingest server** that sends every channel on 
 its own OMT/NDI source for vMix (see [Ingest outputs](#ingest-outputs)).
 
 The program is a **server without a window**: on every platform (Docker, Linux, the Windows
-exe) you start it and then do everything in the browser at `http://<host>:8080/` (on the same
-machine: `http://localhost:8080/`). Each tile shows:
+exe) you start it and then do everything in the browser at `http://<host>:8585/` (on the same
+machine: `http://localhost:8585/`). Each tile shows:
 
 - the channel title (editable live in the web UI)
 - a tally: **LIVE** (green) / **NO SIGNAL** (red) / **CONNECTING** (amber) / **STANDBY**
@@ -59,7 +59,7 @@ does nothing on a channel that's already LIVE, and any logged-in user may use it
 
 ## Web multiviewer
 
-Open `http://<host>:8080/` and log in. The page is just the live multiview, scaled to the
+Open `http://<host>:8585/` and log in. The page is just the live multiview, scaled to the
 window. Press **F** or the fullscreen button (or double-click) and the screen becomes a
 multiviewer. A small toolbar in the corner fades out after 3 seconds and comes back when you
 move the mouse or tap:
@@ -167,13 +167,13 @@ in the `/config` volume. NDI isn't included (its licence doesn't allow it); see
 git clone https://github.com/RedMoreBlue/rtmp-multiview.git && cd rtmp-multiview
 cp .env.example .env            # set MV_PASSWORD (and MV_ADMIN_PASSWORD, MV_DOMAIN)
 mkdir -p config && sudo chown 10001:10001 config
-docker compose up -d                       # LAN only: http://<host>:8080
+docker compose up -d                       # LAN only: http://<host>:8585
 docker compose --profile https up -d       # + Caddy: https://MV_DOMAIN with a real certificate
 ```
 
 For the https profile, `MV_DOMAIN` must be a DNS name that points at the host, with ports 80
 and 443 reachable from the internet (Let's Encrypt checks them). Set `MV_HTTP_BIND=127.0.0.1`
-in `.env` so plain-HTTP port 8080 is only reachable through Caddy. Then open the channels in
+in `.env` so the plain-HTTP web port is only reachable through Caddy. Then open the channels in
 the web UI (⚙). The config is saved to `./config/config.json`.
 
 For OMT/NDI outputs to the LAN, start it with the ingest override, which gives the container
@@ -185,14 +185,16 @@ docker compose -f docker-compose.yml -f docker-compose.ingest.yml up -d
 
 ### Reaching it from the network
 
-No extra environment settings are needed. The default compose file publishes port 8080 on
-all of the host's addresses (`MV_HTTP_BIND=0.0.0.0`), so other machines open
-`http://<server>:8080/`. Only `MV_PASSWORD` is required. If it doesn't open:
+No extra environment settings are needed. The web UI uses port **8585** (`MV_PORT`), and the
+default compose file publishes it on all of the host's addresses (`MV_HTTP_BIND=0.0.0.0`), so
+other machines open `http://<server>:8585/`. Only `MV_PASSWORD` is required. If it doesn't
+open:
 
-- the host firewall must allow TCP 8080 (`ufw allow 8080/tcp`, or the network firewall);
+- the host firewall must allow TCP 8585 (`ufw allow 8585/tcp`, or the network firewall);
 - `MV_HTTP_BIND` in `.env` must not be `127.0.0.1` (that's only for use behind Caddy);
 - with `docker-compose.ingest.yml` the container uses the host's network directly, so the
-  `ports:` mapping doesn't apply and the web UI listens on the host's port 8080. Then also allow
+  `ports:` mapping doesn't apply and the web UI listens on the host's port `MV_PORT` (8585;
+  set another free port in `.env` if something else uses it). Then also allow
   **UDP 5353** (mDNS discovery), **TCP 6400–6600** (OMT) and **TCP 5960–6100** (NDI).
   vMix only lists OMT/NDI sources it discovers itself, so the ingest compose (host network) is
   required for them to show up. On a normal bridged Docker network the settings show a warning
@@ -203,7 +205,8 @@ all of the host's addresses (`MV_HTTP_BIND=0.0.0.0`), so other machines open
 | `MV_PASSWORD` | web password (required; plain or a hash from `--hash-password`) |
 | `MV_ADMIN_PASSWORD` | optional separate password for the settings |
 | `MV_PUBLIC_VIEW` | `1` = the multiview is visible without login |
-| `MV_HTTP_BIND` | address port 8080 is published on (default all) |
+| `MV_PORT` | web UI port (default 8585; on the host itself with the ingest compose) |
+| `MV_HTTP_BIND` | address the web port is published on (default all) |
 | `MV_ALERT_WEBHOOK` | chat webhook for alerts (see [Monitoring](#monitoring-logs-and-alerts)) |
 | `TZ` | time zone of the log lines |
 
@@ -228,7 +231,7 @@ LXC check the LXC's own memory limit); 1 = Python error (see `docker logs`).
 Without compose:
 
 ```bash
-docker run -d --name multiview --restart unless-stopped -p 8080:8080 \
+docker run -d --name multiview --restart unless-stopped -p 8585:8585 \
   -e MV_PASSWORD='your passphrase' -v "$PWD/config:/config" ghcr.io/redmoreblue/rtmp-multiview
 ```
 
@@ -273,8 +276,8 @@ Notes:
 ### A TV as the display
 
 Any small PC or stick computer with a browser works as a TV box: open
-`http://<server>:8080/` in fullscreen (F), e.g. Chromium in kiosk mode at login
-(`chromium --kiosk http://<server>:8080/`). The page reconnects by itself after network
+`http://<server>:8585/` in fullscreen (F), e.g. Chromium in kiosk mode at login
+(`chromium --kiosk http://<server>:8585/`). The page reconnects by itself after network
 drops or a server restart, and keeps the screen awake while it's open. The multiview itself
 runs on the server, so the TV box needs no setup beyond the browser.
 
@@ -299,7 +302,7 @@ chmod +x install.sh
 ./install.sh --ndi      # NDI (downloads the NDI 6 runtime), and set "type": "ndi"
 ```
 
-Open `http://<container-ip>:8080/`, open ⚙ settings, enter the titles and URLs, press
+Open `http://<container-ip>:8585/`, open ⚙ settings, enter the titles and URLs, press
 **Save & apply**.
 The config lives in `/etc/rtmp-multiview/config.json` with mode 600, because it holds the
 stream keys. Running the installer again updates the program and keeps your config.
@@ -350,7 +353,7 @@ Memory: 1 s of buffer is about 45 MB per live 1080p50 feed.
 | Linux (LXC, VM, server) | `./install.sh` (systemd service; add `--omt`/`--ndi` for network outputs) |
 | Windows | double-click `rtmp-multiview.exe` (see [Windows version](#7-windows-version)) |
 
-In every case you then open `http://<host>:8080/` in a browser. Command line:
+In every case you then open `http://<host>:8585/` in a browser. Command line:
 
 ```bash
 rtmp-multiview [config.json]                  # config path (default: next to the program / /config)
@@ -468,7 +471,7 @@ and you use it in the browser.
    finds it through `NDI_RUNTIME_DIR_V6`. Without them the web UI still works and shows the
    outputs as not available.
 3. Double-click the exe. On first start it creates `config.json` next to itself; open
-   `http://localhost:8080/` in a browser. Allow it through the Windows firewall when asked, so
+   `http://localhost:8585/` in a browser. Allow it through the Windows firewall when asked, so
    other machines can open the web page and see the NDI/OMT sources.
 4. Closing the console window (or Ctrl+C) stops it and every ffmpeg it started.
 

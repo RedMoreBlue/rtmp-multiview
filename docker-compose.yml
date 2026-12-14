@@ -2,13 +2,13 @@
 #
 #   cp .env.example .env        # set MV_PASSWORD (and MV_DOMAIN for HTTPS)
 #   mkdir -p config && sudo chown 10001:10001 config
-#   docker compose up -d                      # LAN: http://<host>:8080
+#   docker compose up -d                      # LAN: http://<host>:8585
 #   docker compose --profile https up -d      # + Caddy with automatic HTTPS on MV_DOMAIN
 #   docker compose -f docker-compose.yml -f docker-compose.ingest.yml up -d
 #                                             # ingest: per-channel OMT/NDI outputs on the LAN
 #
 # For access from the internet use the https profile (or your own reverse proxy with TLS),
-# and don't expose port 8080 itself to the internet: it is plain HTTP.
+# and don't expose the web port itself to the internet: it is plain HTTP.
 services:
   multiview:
     image: ghcr.io/redmoreblue/rtmp-multiview:latest
@@ -19,6 +19,8 @@ services:
       MV_ADMIN_PASSWORD: ${MV_ADMIN_PASSWORD:-}
       # 1 = the multiview is visible without login (settings still need the password)
       MV_PUBLIC_VIEW: ${MV_PUBLIC_VIEW:-0}
+      # web UI port (inside the container and, with the ingest file, on the host)
+      MV_PORT: ${MV_PORT:-8585}
       # chat webhook for alerts (Slack/Discord/Teams); also settable in the web UI
       MV_ALERT_WEBHOOK: ${MV_ALERT_WEBHOOK:-}
       # time zone of the log lines (the on-screen clock has its own setting in the web UI)
@@ -28,7 +30,7 @@ services:
     volumes:
       - ./config:/config
     ports:
-      - "${MV_HTTP_BIND:-0.0.0.0}:8080:8080"
+      - "${MV_HTTP_BIND:-0.0.0.0}:${MV_PORT:-8585}:${MV_PORT:-8585}"
     deploy:
       resources:
         limits:
@@ -41,6 +43,7 @@ services:
     depends_on: [multiview]
     environment:
       MV_DOMAIN: ${MV_DOMAIN:-}
+      MV_PORT: ${MV_PORT:-8585}
     ports:
       - "80:80"
       - "443:443"

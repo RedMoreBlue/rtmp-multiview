@@ -12,7 +12,7 @@ tally, the incoming resolution, codec and the frame rate actually being
 received, audio peak meters for embedded channels 1-2 and, when a feed is down,
 the reason. A clock in the middle makes a frozen output obvious.
 
-Everything is used from the browser (default http://<host>:8080/): the live multiview, the
+Everything is used from the browser (default http://<host>:8585/): the live multiview, the
 channel settings, listening to a channel. The program itself is a server without a window.
 
 Usage:  multiview.py [/path/to/config.json]
@@ -79,7 +79,7 @@ DEFAULT_CONFIG = {
         "command": None,               # for type=custom: list, placeholders {width} {height} {fps} {name}
     },
     "web": {
-        "bind": "0.0.0.0", "port": 8080,
+        "bind": "0.0.0.0", "port": 8585,  # env MV_PORT overrides the port
         # Login. Plain text or a hash from `multiview.py --hash-password`. Env MV_PASSWORD /
         # MV_ADMIN_PASSWORD override these. Empty password = no login (only for a trusted LAN).
         "password": "",
@@ -152,7 +152,7 @@ DEFAULT_CONFIG = {
     ],
 }
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 ALLOWED_SCHEMES = ("rtmp://", "rtmps://", "rtmpt://", "rtmpe://", "srt://", "http://",
                    "https://", "rtsp://", "rtsps://", "udp://", "rtp://", "tcp://")
@@ -3148,6 +3148,12 @@ class App:
                 cfg["ffmpeg"] = local
         while len(cfg["inputs"]) < 4:
             cfg["inputs"].append({"name": f"Channel {len(cfg['inputs']) + 1}", "url": ""})
+        if os.environ.get("MV_PORT"):
+            try:
+                cfg["web"]["port"] = int(os.environ["MV_PORT"])
+            except ValueError:
+                log.error("MV_PORT=%r is not a port number - using %s", os.environ["MV_PORT"],
+                          cfg["web"].get("port"))
         if os.environ.get("MV_ALERT_WEBHOOK"):
             cfg["alerts"]["webhook_url"] = os.environ["MV_ALERT_WEBHOOK"].strip()
         return cfg

@@ -1,6 +1,6 @@
 # RTMP Multiview (developed with AI) - web multiviewer / ingest server in a container.
 #   docker build -t rtmp-multiview .
-#   docker run -d -p 8080:8080 -e MV_PASSWORD=... -v ./config:/config rtmp-multiview
+#   docker run -d -p 8585:8585 -e MV_PASSWORD=... -v ./config:/config rtmp-multiview
 
 # --- OMT (Open Media Transport, MIT licence): libvmx codec + libomt, built from source -------
 FROM mcr.microsoft.com/dotnet/sdk:8.0 AS omt
@@ -53,6 +53,7 @@ COPY multiview.py /app/multiview.py
 # NDI is not included (its licence doesn't allow that here). For NDI outputs mount the NDI
 # runtime (libndi.so.6) into /opt/ndi, see README "Ingest outputs".
 ENV MV_CONFIG=/config/config.json \
+    MV_PORT=8585 \
     MV_REQUIRE_PASSWORD=1 \
     NDI_RUNTIME_DIR_V6=/opt/ndi \
     PYTHONUNBUFFERED=1 \
@@ -61,10 +62,10 @@ ENV MV_CONFIG=/config/config.json \
 USER multiview
 WORKDIR /config
 VOLUME /config
-EXPOSE 8080
+EXPOSE 8585
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4)"]
+  CMD ["python3", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.environ.get('MV_PORT', '8585'), timeout=4)"]
 
 ENTRYPOINT ["python3", "/app/multiview.py"]
 CMD ["--headless"]

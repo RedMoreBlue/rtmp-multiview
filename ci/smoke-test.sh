@@ -47,7 +47,7 @@ cat > "$CFG/config.json" <<EOF
  "clock_timezone": "Europe/Berlin"}
 EOF
 chmod -R a+rwX "$CFG"
-docker run -d --name mvapp-$$ --network "$NET" -p 18080:8080 -e MV_PASSWORD="$PW" \
+docker run -d --name mvapp-$$ --network "$NET" -p 18080:8585 -e MV_PASSWORD="$PW" \
   --health-interval=3s -v "$CFG:/config" "$IMG" >/dev/null
 
 for i in $(seq 1 40); do curl -fs "$BASE/healthz" >/dev/null 2>&1 && break; sleep 1; done
@@ -162,7 +162,7 @@ docker exec mvapp-$$ sh -c 'test -s /config/logs/multiview.log && test -s /confi
 docker exec mvapp-$$ grep -q "$KEY" /config/logs/multiview.log && fail "stream key in log file" || pass "stream key not in log file"
 
 # public view (optional): picture and status without login, settings still locked
-docker run -d --name mvpub-$$ -p 18081:8080 -e MV_PASSWORD="$PW" -e MV_PUBLIC_VIEW=1 "$IMG" >/dev/null
+docker run -d --name mvpub-$$ -p 18081:8585 -e MV_PASSWORD="$PW" -e MV_PUBLIC_VIEW=1 "$IMG" >/dev/null
 for i in $(seq 1 30); do curl -fs http://127.0.0.1:18081/healthz >/dev/null 2>&1 && break; sleep 1; done
 c1=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/status)
 c2=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/config)
@@ -177,12 +177,11 @@ warn=$(curl -s -b "$JAR" "$BASE/api/status" | python3 -c 'import sys,json; print
 # own mDNS responder; browse for them like vMix does and receive from the address found
 OCFG=$(mktemp -d)
 cat > "$OCFG/config.json" <<CFGEOF
-{"web": {"port": 18090},
- "inputs": [{"name": "Disc", "url": "rtmp://127.0.0.1:1/none", "out": {"type": "omt", "name": "CI mDNS"}},
+{"inputs": [{"name": "Disc", "url": "rtmp://127.0.0.1:1/none", "out": {"type": "omt", "name": "CI mDNS"}},
             {"name": "Two", "url": ""}, {"name": "Three", "url": ""}, {"name": "Four", "url": ""}]}
 CFGEOF
 chmod -R a+rwX "$OCFG"
-docker run -d --name mvomt-$$ --network host -e MV_PASSWORD="$PW" -v "$OCFG:/config" "$IMG" >/dev/null
+docker run -d --name mvomt-$$ --network host -e MV_PORT=18090 -e MV_PASSWORD="$PW" -v "$OCFG:/config" "$IMG" >/dev/null
 for i in $(seq 1 30); do curl -fs http://127.0.0.1:18090/healthz >/dev/null 2>&1 && break; sleep 1; done
 found=""
 for i in $(seq 1 10); do
